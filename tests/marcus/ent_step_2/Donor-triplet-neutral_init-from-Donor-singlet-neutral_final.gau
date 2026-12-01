@@ -1,0 +1,10 @@
+%Oldchk=Donor-singlet-neutral_final.chk
+%chk=Donor-triplet-neutral_init-from-Donor-singlet-neutral_final.chk
+# scf(maxcycle=500,xqc) uwb97xd/GENECP scrf=(smd,solvent=acetonitrile,ExternalIteration,NonEq=read) Geom=Check Guess(read) nosymm
+
+Second step
+
+0 3
+
+@/home/595/np9048/sources/BasisSetGaussian/ma-def2-TZVP.gbs/N
+
