@@ -1,0 +1,233 @@
+                                                             
+*************************************************************
+* ComChemKit v0.1.6 developed by Le Nhan Pham               *
+* https://github.com/lenhanpham/ComChemKit                  *
+*************************************************************
+                                                             
+AUTOMATIC MARCUS WORKFLOW
+==========================================================================
+Project: ent
+Input: ent.inp
+Gaussian: /apps/gaussian/g16c01/g16/g16
+Started: 2026-12-01 18:58:15
+Execution: sequential in the current allocation (one Gaussian process at a time)
+Input step setting is ignored; automatic mode runs every stage.
+Progress and final report: ent.log
+
+STEP 1: geometry optimization and frequencies
+
+[1/12] Donor-init optimization (2026-12-01 18:58:15)
+  Input: ent_step_1/Donor-triplet-neutral_init.gau
+  Gaussian log: ent_step_1/Donor-triplet-neutral_init.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Donor-triplet-neutral_init.log
+[1/12] Completed: Donor-init optimization (2026-12-01 19:04:03)
+
+[2/12] Donor-final optimization (2026-12-01 19:04:03)
+  Input: ent_step_1/Donor-singlet-neutral_final.gau
+  Gaussian log: ent_step_1/Donor-singlet-neutral_final.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Donor-singlet-neutral_final.log
+[2/12] Completed: Donor-final optimization (2026-12-01 19:09:11)
+
+[3/12] Acceptor-init optimization (2026-12-01 19:09:11)
+  Input: ent_step_1/Acceptor-singlet-neutral_init.gau
+  Gaussian log: ent_step_1/Acceptor-singlet-neutral_init.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-singlet-neutral_init.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-singlet-neutral_init.log
+[3/12] Completed: Acceptor-init optimization (2026-12-01 19:21:11)
+
+[4/12] Acceptor-final optimization (2026-12-01 19:21:11)
+  Input: ent_step_1/Acceptor-triplet-neutral_final.gau
+  Gaussian log: ent_step_1/Acceptor-triplet-neutral_final.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_1/Acceptor-triplet-neutral_final.log
+[4/12] Completed: Acceptor-final optimization (2026-12-01 20:27:45)
+
+Step 1 complete; generating step-2 inputs.
+
+STEP 2a: equilibrium single points
+
+[5/12] Donor-init equilibrium (2026-12-01 20:27:46)
+  Input: ent_step_2/Donor-triplet-neutral_init.gau
+  Gaussian log: ent_step_2/Donor-triplet-neutral_init.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Donor-triplet-neutral_init.log
+[5/12] Completed: Donor-init equilibrium (2026-12-01 20:32:54)
+
+[6/12] Donor-final equilibrium (2026-12-01 20:32:54)
+  Input: ent_step_2/Donor-singlet-neutral_final.gau
+  Gaussian log: ent_step_2/Donor-singlet-neutral_final.log
+  Status: running
+[6/12] Completed: Donor-final equilibrium (2026-12-01 20:36:28)
+
+[7/12] Acceptor-init equilibrium (2026-12-01 20:36:28)
+  Input: ent_step_2/Acceptor-singlet-neutral_init.gau
+  Gaussian log: ent_step_2/Acceptor-singlet-neutral_init.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Acceptor-singlet-neutral_init.log
+[7/12] Completed: Acceptor-init equilibrium (2026-12-01 20:42:47)
+
+[8/12] Acceptor-final equilibrium (2026-12-01 20:42:47)
+  Input: ent_step_2/Acceptor-triplet-neutral_final.gau
+  Gaussian log: ent_step_2/Acceptor-triplet-neutral_final.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Acceptor-triplet-neutral_final.log
+[8/12] Completed: Acceptor-final equilibrium (2026-12-01 20:49:42)
+
+STEP 2b: cross single points
+
+[9/12] Donor-final-from-init cross (2026-12-01 20:49:42)
+  Input: ent_step_2/Donor-singlet-neutral_final-from-Donor-triplet-neutral_init.gau
+  Gaussian log: ent_step_2/Donor-singlet-neutral_final-from-Donor-triplet-neutral_init.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Donor-singlet-neutral_final-from-Donor-triplet-neutral_init.log
+[9/12] Completed: Donor-final-from-init cross (2026-12-01 20:55:26)
+
+[10/12] Donor-init-from-final cross (2026-12-01 20:55:26)
+  Input: ent_step_2/Donor-triplet-neutral_init-from-Donor-singlet-neutral_final.gau
+  Gaussian log: ent_step_2/Donor-triplet-neutral_init-from-Donor-singlet-neutral_final.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Donor-triplet-neutral_init-from-Donor-singlet-neutral_final.log
+[10/12] Completed: Donor-init-from-final cross (2026-12-01 21:01:02)
+
+[11/12] Acceptor-final-from-init cross (2026-12-01 21:01:02)
+  Input: ent_step_2/Acceptor-triplet-neutral_final-from-Acceptor-singlet-neutral_init.gau
+  Gaussian log: ent_step_2/Acceptor-triplet-neutral_final-from-Acceptor-singlet-neutral_init.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Acceptor-triplet-neutral_final-from-Acceptor-singlet-neutral_init.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Acceptor-triplet-neutral_final-from-Acceptor-singlet-neutral_init.log
+[11/12] Completed: Acceptor-final-from-init cross (2026-12-01 21:11:03)
+
+[12/12] Acceptor-init-from-final cross (2026-12-01 21:11:03)
+  Input: ent_step_2/Acceptor-singlet-neutral_init-from-Acceptor-triplet-neutral_final.gau
+  Gaussian log: ent_step_2/Acceptor-singlet-neutral_init-from-Acceptor-triplet-neutral_final.log
+  Status: running
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Acceptor-singlet-neutral_init-from-Acceptor-triplet-neutral_final.log
+  Still running; see /scratch/f81/np9048/CCK-marcus/ent_step_2/Acceptor-singlet-neutral_init-from-Acceptor-triplet-neutral_final.log
+[12/12] Completed: Acceptor-init-from-final cross (2026-12-01 21:23:15)
+
+All 12 Gaussian jobs completed. Calculating Marcus barriers...
+
+Marcus Theory Barrier Calculation (Four-Point Method)
+==========================================================================
+Project          : ent
+Calculation type : EnT
+Configured phase : solution phase
+Barrier models   : symmetric and asymmetric
+Report level     : default
+Step 1 directory: ent_step_1
+Step 2 directory: ent_step_2
+
+LEVELS OF THEORY AND THERMOCHEMISTRY
+--------------------------------------------------------------------------
+Theory settings below are configured in the input; log routes are not verified.
+
+Step 1 — optimization and frequencies
+  Functional    : uwb97xd
+  Basis set     : 6-31G(d)
+  Solvent model : smd
+  Solvent       : acetonitrile
+
+Step 2 — single-point electronic energies
+  Functional    : uwb97xd
+  Basis set     : GENECP
+  Basis file    : ma-def2-TZVP.gbs/N
+  Solvent model : smd
+  Solvent       : acetonitrile
+  Job types     : equilibrium and cross (configured routes)
+  Energy source : After PCM, falling back to SCF Done
+
+Thermochemistry
+  Requested     : step-1 log values
+  Actual source : step-1 log values
+  Input T       : 298.15 K
+  Concentration : 1.000 mol/L (phase correction)
+  Input pressure: 1.000 atm (thermo recalculation only)
+  Phase standard: 1 atm (fixed)
+  Low-vib method: grimme; ravib=100.000 cm^-1
+  Scale factors : ZPE=1.000, heat=1.000, entropy=1.000, Cv=1.000
+  Interpolation : 100.000 cm^-1; imaginary threshold=0.000 cm^-1
+  Other settings: mass mode=3, phase mode=0, external energy=0.000000000 Hartree
+  Point group   : (not specified); HG entropy=off; Bav=(not specified)
+  Low-vib, scaling and other thermo settings apply only to recalculated states.
+
+RESULTS
+--------------------------------------------------------------------------
+All reaction and activation energies use phase-corrected Gibbs energies.
+Atomic units (au) are Hartree.
+  Reaction free energy, Delta G°    -60.9700 kJ/mol   -14.5722 kcal/mol   -0.023222223 au   -0.6319 eV
+  Reorganization energy, lambda R   346.0787 kJ/mol    82.7147 kcal/mol    0.131814401 au    3.5869 eV
+  Reorganization energy, lambda P   173.0664 kJ/mol    41.3638 kcal/mol    0.065917496 au    1.7937 eV
+  Average reorganization, lambda    259.5726 kJ/mol    62.0393 kcal/mol    0.098865948 au    2.6903 eV
+
+  Delta G‡ (symmetric)               37.9884 kJ/mol     9.0794 kcal/mol    0.014469019 au    0.3937 eV
+  Delta G‡ (asymmetric)              27.8427 kJ/mol     6.6546 kcal/mol    0.010604722 au    0.2886 eV
+
+STATE ASSIGNMENTS AND THERMAL PROVENANCE
+--------------------------------------------------------------------------
+R = initial/reactant state; P = final/product state.
+  D-R  Donor initial: Donor (charge +0, multiplicity 3, method DFT)
+       Thermal: step-1 log; T=298.15 K (log)
+  D-P  Donor final: Donor (charge +0, multiplicity 1, method DFT)
+       Thermal: step-1 log; T=298.15 K (log)
+  A-R  Acceptor initial: Acceptor (charge +0, multiplicity 1, method DFT)
+       Thermal: step-1 log; T=298.15 K (log)
+  A-P  Acceptor final: Acceptor (charge +0, multiplicity 3, method DFT)
+       Thermal: step-1 log; T=298.15 K (log)
+
+EQUILIBRIUM ELECTRONIC AND GIBBS ENERGIES (Hartree)
+--------------------------------------------------------------------------
+G = E(equilibrium) + thermal Gibbs correction + phase correction.
+State      E(equilibrium)       Thermal G           Phase       G corrected
+D-R        -973.556221381     0.130127000     0.003018804    -973.423075577
+D-P        -973.664025736     0.136403000     0.003018804    -973.524603932
+A-R        -795.873071561     0.280939000     0.003018804    -795.589113757
+A-P        -795.788689429     0.274863000     0.003018804    -795.510807625
+
+CROSS ELECTRONIC ENERGIES (Hartree)
+--------------------------------------------------------------------------
+Electronic state evaluated at the other state's geometry.
+Molecule      State              Geometry                       Energy
+Donor         final (D-P)        initial (D-R)          -973.654298969
+Donor         initial (D-R)      final (D-P)            -973.547395419
+Acceptor      final (A-P)        initial (A-R)          -795.732498700
+Acceptor      initial (A-R)      final (A-P)            -795.750083122
+
+REORGANIZATION ENERGY COMPONENTS (kcal/mol)
+--------------------------------------------------------------------------
+lambda R: initial state; lambda P: final state. Total = donor + acceptor.
+                            Donor       Acceptor          Total
+lambda R                   5.5384        77.1764        82.7147
+lambda P                   6.1036        35.2602        41.3638
+
+DEFINITIONS
+--------------------------------------------------------------------------
+  Delta G° = G(D-P) + G(A-P) - G(D-R) - G(A-R)
+  lambda R = [E(D-R at D-P) - E(D-R at D-R)]
+           + [E(A-R at A-P) - E(A-R at A-R)]
+  lambda P = [E(D-P at D-R) - E(D-P at D-P)]
+           + [E(A-P at A-R) - E(A-P at A-P)]
+  lambda = (lambda R + lambda P) / 2
+  Delta G‡ (symmetric) = (lambda + Delta G°)^2 / (4 lambda)
+  Delta G‡ (asymmetric) = lambda R * [(-lambda P +
+    sqrt(lambda R * lambda P + (lambda R - lambda P) * Delta G°))
+    / (lambda R - lambda P)]^2; equal lambdas use the symmetric limit.
+
+Calculation completed at: Tue Dec  1 21:23:15 2026
+
+                    ---------- Happy calculation ----------
+                    ---- ComChemKit normally terminated ---
