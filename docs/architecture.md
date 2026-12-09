@@ -75,12 +75,15 @@ Here is the functional breakdown of the `src/` directory.
 *   `signal_handler.*`: OS-level interrupt hooking (Ctrl+C graceful shutdowns).
 *   **Concrete Commands**:
     *   `extract_command.cpp`: Dispatches to `qc_extractor`.
+    *   `extract_au_command.cpp`: Dispatches to `high_level_energy` in single-file component breakdown mode (`extract-au`).
     *   `thermo_command.cpp`: Dispatches to the `thermo` advanced analysis module.
     *   `create_input_command.cpp`: Dispatches to `input_gen`.
     *   `checker_command.cpp`: Dispatches to `job_checker`.
-    *   `high_level_command.cpp`: Dispatches to `high_level_energy`.
+    *   `high_level_command.cpp`: Dispatches to `high_level_energy` (`high-kj`, `high-au`).
     *   `extract_coords_command.cpp`: Dispatches to `coord_extractor`.
+    *   `ivcoord_command.cpp`: Dispatches to `ivcoord` imaginary-mode displacement runner.
     *   `rmsd_command.cpp`: Dispatches to the `rmsd` structure-comparison module.
+    *   `marcus_command.cpp`: Dispatches to the `marcus` four-point barrier workflow.
 
 > [!TIP]
 > **To add a new feature to the CLI**:
@@ -114,7 +117,21 @@ Here is the functional breakdown of the `src/` directory.
 ### `src/high_level/`
 *Specialized energy calculators combining calculations.*
 
-*   **`high_level_energy.*`**: Implements composite logic (like deriving absolute zero point energies combined from external high-level electronic energy sp calculations).
+*   **`high_level_energy.*`**: Implements two-level composite thermodynamics (`high-kj`, `high-au`) and single-file component breakdown (`extract-au`) using single-pass 128 KB chunked `std::string_view` streaming and lock-free dynamic work-stealing.
+
+### `src/ivcoord/` (Imaginary Mode Displacement)
+*QRC-style transition-state geometry displacement.*
+
+*   **`ivcoord_data.h` / `ivcoord_parser_base.h` / `gaussian_ivcoord_parser.*` / `ivcoord_runner.*`**: Parses Cartesian coordinates and imaginary normal-mode displacement vectors from Gaussian logs and generates displaced `_p.xyz` / `_m.xyz` structures.
+
+### `src/marcus/` (Marcus Theory Barriers)
+*Four-point Marcus barrier calculations for OSET and EnT.*
+
+*   **`marcus_types.h`**: Shared `MarcusProject`, `MarcusMolecule`, `MarcusState`, `TddftOptions`, and `MarcusResult` structures.
+*   **`marcus_input_gen.*`**: Generates Step 1 (`opt_freq`, `NonEq=write`) and Step 2 (equilibrium and cross-state non-equilibrium single-point, `ExternalIteration,NonEq=read`) Gaussian inputs with DFT/TD-DFT route resolution.
+*   **`marcus_calculator.*`**: Extracts two-level electronic and thermal energies (with optional `ThermoInterface` recalculation) and computes reorganization energies ($\lambda_D$, $\lambda_A$, $\lambda$), driving forces ($\Delta G$), and symmetric/asymmetric activation barriers.
+*   **`marcus_io.*`**: Manages `<project>_step_1/` and `<project>_step_2/` directories, manifests, and barrier report formatting.
+*   **`marcus_auto.*`**: Sequential automatic Gaussian execution (`run_automatic`) inside the active allocation.
 
 ### `src/rmsd/` (Structure Comparison)
 *A dependency-free port of the Rust `rmsd` tool.*

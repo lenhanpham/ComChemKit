@@ -8,7 +8,7 @@ ComChemKit User Manual
 
 **ComChemKit** is a high-performance, cluster-safe program designed to extract data from computational chemistry outputs and to create inputs. It runs in parallel with comprehensive safety features to prevent system overload and ensure stable operation in shared computing environments.
 
-.. image:: _static/im.png
+.. image:: _static/im.jpg
     :alt: ComChemKit Results
     :align: center
     :scale: 75%
@@ -121,7 +121,7 @@ ComChemKit is released under the MIT License. See the LICENSE file for details.
 Version Information
 ===================
 
-Current Version: **v0.1.6**
+Current Version: **v0.1.7**
 
 - **v0.000.1**: Initial release featuring parallel data extraction, computational chemistry input generation, and thermo module for multi-program thermodynamic calculations
 - **v0.000.2**: Updated version with new calculation types and improvements in create input functionality
@@ -137,5 +137,6 @@ Current Version: **v0.1.6**
 - **v0.1.4**: New feature: extract-au and tabulate energy components in au like extract (opt freq) 
 - **v0.1.5**: Fixed bugs in the module rmsd  
 - **v0.1.6**: Support single electron transfer and energy transfer barrier calculations using four-point methods  
+- **v0.1.7**: Enchance the performance of high_level module 
 .. note::
-    This documentation is for ComChemKit v0.1.6. For older versions, please refer to the archived documentation.
+    This documentation is for ComChemKit v0.1.7. For older versions, please refer to the archived documentation.

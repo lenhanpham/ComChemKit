@@ -9,114 +9,123 @@ Project Overview
 Architecture
 ------------
 
-ComChemKit is a C++20 application designed for high-performance processing of computational chemistry log files. The codebase follows a modular architecture with clear separation of concerns:
+ComChemKit is a C++17 application designed for high-performance processing of computational chemistry log files. The codebase follows a modular architecture built around the Command Pattern with clear separation of concerns:
 
 .. code-block::
-├── src/
-│   ├── main.cpp                           # Application entry point
-│   ├── extraction/
-│   │   ├── coord_extractor.cpp
-│   │   ├── coord_extractor.h
-│   │   ├── gaussian_extractor.cpp
-│   │   └── gaussian_extractor.h
-│   ├── high_level/
-│   │   ├── high_level_energy.cpp
-│   │   └── high_level_energy.h
-│   ├── input_gen/
-│   │   ├── create_input.cpp
-│   │   ├── create_input.h
-│   │   ├── parameter_parser.cpp
-│   │   └── parameter_parser.h
-│   ├── ivcoord/
-│   │   ├── ivcoord_data.h
-│   │   ├── ivcoord_parser_base.h
-│   │   ├── gaussian_ivcoord_parser.h
-│   │   ├── gaussian_ivcoord_parser.cpp
-│   │   ├── ivcoord_runner.h
-│   │   └── ivcoord_runner.cpp
-│   ├── rmsd/
-│   │   ├── rmsd_types.h
-│   │   ├── elements.h / elements.cpp
-│   │   ├── linalg.h / linalg.cpp
-│   │   ├── geom.h / geom.cpp
-│   │   ├── inertia.h / inertia.cpp
-│   │   ├── reorder.h / reorder.cpp
-│   │   ├── reflect.h / reflect.cpp
-│   │   ├── rmsd_io.h / rmsd_io.cpp
-│   │   ├── pipeline.h / pipeline.cpp
-│   │   ├── struct_list.h / struct_list.cpp
-│   │   └── matrix.h / matrix.cpp
-│   ├── job_management/
-│   │   ├── job_checker.cpp
-│   │   ├── job_checker.h
-│   │   ├── job_scheduler.cpp
-│   │   └── job_scheduler.h
-│   ├── ui/
-│   │   ├── help_utils.cpp
-│   │   ├── help_utils.h
-│   │   ├── interactive_mode.cpp
-│   │   └── interactive_mode.h
-│   └── utilities/
-│       ├── command_system.cpp
-│       ├── command_system.h
-│       ├── config_manager.cpp
-│       ├── config_manager.h
-│       ├── metadata.cpp
-│       ├── metadata.h
-│       ├── module_executor.cpp
-│       ├── module_executor.h
-│       ├── utils.cpp
-│       ├── utils.h
-│       └── version.h
-├── tests/
-├── docs/
-├── resources/
-├── CMakeLists.txt                      # CMake build configuration
-├── Doxyfile                            # Doxygen configuration
-├── LICENSE                             # Project license
-├── Makefile                            # Make build system
-└── README.MD                           # User documentation
+
+   ├── src/
+   │   ├── main.cpp                           # Application entry point
+   │   ├── commands/                          # Command Pattern routing & CLI handlers
+   │   │   ├── icommand.h                     # Base command interface
+   │   │   ├── command_registry.h / .cpp      # Singleton command registry
+   │   │   ├── command_system.h / .cpp        # CLI option & context parser
+   │   │   ├── signal_handler.h / .cpp        # Graceful SIGINT/SIGTERM handling
+   │   │   ├── checker_command.h / .cpp       # Job status checker (done/errors/pcm/imode)
+   │   │   ├── create_input_command.h / .cpp  # Input generation (ci)
+   │   │   ├── extract_command.h / .cpp       # Default thermodynamic extraction (extract)
+   │   │   ├── extract_au_command.h / .cpp    # Single-file component breakdown (extract-au)
+   │   │   ├── extract_coords_command.h / .cpp # Coordinate extraction (xyz)
+   │   │   ├── high_level_command.h / .cpp    # High-level energies (high-kj/high-au)
+   │   │   ├── ivcoord_command.h / .cpp       # Imaginary mode displacement (ivcoord)
+   │   │   ├── marcus_command.h / .cpp        # Marcus barrier workflow (marcus)
+   │   │   ├── rmsd_command.h / .cpp          # RMSD structure comparison (rmsd)
+   │   │   └── thermo_command.h / .cpp        # OpenThermo analysis (thermo)
+   │   ├── extraction/
+   │   │   ├── coord_extractor.h / .cpp       # Cartesian coordinate -> XYZ extractor
+   │   │   └── qc_extractor.h / .cpp          # Multi-threaded log extractor & resource managers
+   │   ├── high_level/
+   │   │   └── high_level_energy.h / .cpp     # Single-pass streaming high-kj/high-au/extract-au engine
+   │   ├── input_gen/
+   │   │   ├── create_input.h / .cpp          # Gaussian input generator
+   │   │   └── parameter_parser.h / .cpp      # Template parameter file parser
+   │   ├── ivcoord/
+   │   │   ├── ivcoord_data.h
+   │   │   ├── ivcoord_parser_base.h
+   │   │   ├── gaussian_ivcoord_parser.h / .cpp
+   │   │   └── ivcoord_runner.h / .cpp
+   │   ├── marcus/                            # Marcus theory barrier calculations (OSET & EnT)
+   │   │   ├── marcus_types.h                 # Shared project, molecule, state & result structs
+   │   │   ├── marcus_input_gen.h / .cpp      # Step 1 (opt+freq) & Step 2 (eq/non-eq SP) input gen
+   │   │   ├── marcus_calculator.h / .cpp     # Four-point lambda, dG, and barrier calculations
+   │   │   ├── marcus_io.h / .cpp             # Directory, manifest & barrier report I/O
+   │   │   └── marcus_auto.h / .cpp           # Automatic sequential Gaussian runner
+   │   ├── rmsd/                              # Dependency-free RMSD & pairwise matrix module
+   │   │   ├── rmsd_types.h
+   │   │   ├── elements.h / .cpp
+   │   │   ├── linalg.h / .cpp
+   │   │   ├── geom.h / .cpp
+   │   │   ├── inertia.h / .cpp
+   │   │   ├── reorder.h / .cpp
+   │   │   ├── reflect.h / .cpp
+   │   │   ├── rmsd_io.h / .cpp
+   │   │   ├── pipeline.h / .cpp
+   │   │   ├── struct_list.h / .cpp
+   │   │   └── matrix.h / .cpp
+   │   ├── thermo/                            # Integrated OpenThermo thermodynamics engine
+   │   │   ├── thermo.h / .cpp                # ThermoInterface bridge to ComChemKit
+   │   │   ├── calc.h / .cpp                  # Partition functions & quasi-RRHO treatments
+   │   │   ├── loadfile.h / .cpp              # Multi-program QC output loaders
+   │   │   ├── symmetry.h / .cpp              # Point-group & rotational symmetry detection
+   │   │   ├── atommass.h / .cpp              # Isotope mass tables
+   │   │   ├── util.h / .cpp                  # Math & parsing utilities
+   │   │   ├── chemsys.h                      # SystemData & molecular state
+   │   │   ├── omp_config.h                   # OpenMP thread detection
+   │   │   └── help_utils.h / .cpp
+   │   ├── job_management/
+   │   │   ├── job_checker.h / .cpp           # Log status classification & organization
+   │   │   └── job_scheduler.h / .cpp         # SLURM/PBS/SGE/LSF resource detection
+   │   ├── ui/
+   │   │   ├── help_utils.h / .cpp            # CLI help menus
+   │   │   └── interactive_mode.h / .cpp      # Interactive shell mode
+   │   └── utilities/
+   │       ├── config_manager.h / .cpp        # Configuration file loader
+   │       ├── loadfile.h / .cpp              # Shared file loading helpers
+   │       ├── metadata.h / .cpp              # Program banner & metadata
+   │       ├── utils.h / .cpp                 # Unified file reader (FULL/TAIL/SMART) & helpers
+   │       └── version.h                      # Version constants
+   ├── tests/                                 # Automated CTest & fixture suites
+   ├── docs/                                  # Sphinx & Breathe/Exhale documentation
+   ├── resources/                             # Desktop/Windows resources & quick-start guides
+   ├── CMakeLists.txt                         # CMake build & CTest configuration
+   ├── Doxyfile                               # Doxygen configuration
+   ├── LICENSE                                # Project license
+   ├── Makefile                               # Make build system
+   └── README.MD                              # User documentation
 
 
-New Modules in v0.5.0
----------------------
+Core & Feature Modules
+----------------------
 
-**Interactive Mode (interactive_mode.h/.cpp)**
+**Command System (commands/)**
+    - Implements the Command Pattern via ``ICommand``, ``CommandRegistry``, and ``CommandParser``
+    - Decouples CLI argument parsing and help output from computational backend modules
+    - Coordinates graceful shutdown via ``signal_handler`` (``g_shutdown_requested``)
+
+**Extraction Engine (extraction/)**
+    - ``qc_extractor.h/.cpp``: Multi-threaded log extractor with ``MemoryMonitor``, ``FileHandleManager`` semaphore, and ``ThreadSafeErrorCollector``
+    - ``coord_extractor.h/.cpp``: Backward-seeking coordinate extractor writing XYZ files and organizing by job status
+
+**Interactive Mode (ui/interactive_mode.h/.cpp)**
     - Windows-specific interactive interface
     - Menu-driven command selection
     - Automatic extraction before entering interactive mode
 
-**Coordinate Processing (coord_extractor.h/.cpp)**
-    - Extract final Cartesian coordinates from log files
-    - XYZ format conversion and organization
-    - Support for completed and running job separation
+**Input Generation (input_gen/)**
+    - ``create_input.h/.cpp``: Generate Gaussian input files from XYZ coordinates for multiple calculation types (SP, OPT, TS, IRC, TD-DFT) and two-section Link1 PCM fix mode (``--fix-pcm``)
+    - ``parameter_parser.h/.cpp``: Template parameter file parsing and validation
 
-**Input Generation (create_input.h/.cpp)**
-    - Generate Gaussian input files from XYZ coordinates
-    - Template system for reusable parameter sets
-    - Support for multiple calculation types (SP, OPT, TS, IRC)
-    - Two-section Link1 PCM fix mode (``--fix-pcm``) to resolve solvation discontinuity
-      errors by relaxing geometry on an SES surface before the main calculation
+**High-Level Energy Calculations (high_level/)**
+    - ``high_level_energy.h/.cpp``: Combines high-level electronic energies (``./<file>``) with low-level thermal corrections (``../<file>``) for ``high-kj`` and ``high-au``, and supports single-file component breakdown for ``extract-au``
+    - Uses lock-free dynamic work-stealing and single-pass 128 KB chunked ``std::string_view`` streaming (zero-regex first-character dispatch, stack/``std::from_chars`` float parsing, in-flight SCRF detection, and EOF tail status extraction)
+    - Integrates with ``ThermoInterface`` for custom ``-T``/``-P``/``-conc`` quasi-RRHO recalculations
 
-**High-Level Energy Calculations (high_level_energy.h/.cpp)**
-    - Combine high-level electronic energies with low-level thermal corrections
-    - Support for kJ/mol and atomic unit outputs
-    - Directory-based energy combination workflow
+**Thermodynamics Engine (thermo/)**
+    - Integrated OpenThermo module supporting Gaussian, ORCA, GAMESS-US, NWChem, CP2K, VASP, Q-Chem, xTB, and ``.otm`` files
+    - Computes RRHO and quasi-RRHO (Harmonic, Truhlar, Grimme, Minenkov, Head-Gordon) thermal corrections and point-group symmetry
 
-**Job Status Management (job_checker.h/.cpp)**
-    - Comprehensive job status checking and organization
-    - Support for multiple error types (PCM, imaginary frequencies)
-    - Automated file organization by job status
-
-**Metadata Handling (metadata.h/.cpp)**
-    - File metadata extraction and validation
-    - Job completion status detection
-    - File size and timestamp tracking
-
-**Parameter File Parsing (parameter_parser.h/.cpp)**
-    - Template parameter file parsing
-    - Configuration file format support
-    - Validation and error reporting
+**Job Status & Scheduler Management (job_management/)**
+    - ``job_checker.h/.cpp``: Comprehensive job status checking and organization (completed, errors, PCM, imaginary frequencies)
+    - ``job_scheduler.h/.cpp``: Integrates with SLURM, PBS, SGE, and LSF limits for cluster-safe thread/memory scaling
 
 **IVCoord Module (ivcoord/)**
     - Displace molecular geometry along imaginary normal modes (QRC method)
@@ -132,6 +141,14 @@ New Modules in v0.5.0
     - ``reorder`` (built-in Munkres Hungarian, distance, inertia-hungarian, brute), ``reflect`` (48 swap x reflection trials)
     - ``rmsd_io`` (XYZ/PDB readers incl. ``.gz`` via zlib, XYZ writer), ``pipeline`` (filter -> center -> reorder/reflect -> RMSD), ``struct_list`` + ``matrix`` (parallel pairwise CSV, resume, ``--rows`` chunking, ``--merge-csv``)
     - Threads/memory reuse the extract scheme (``calculateSafeThreadCount`` / ``calculateSafeMemoryLimit``); fixtures + ``test_rmsd.sh`` in ``tests/rmsd/``
+
+**Marcus Theory Module (marcus/)**
+    - Four-point Marcus barrier calculations for Outer-Sphere Single Electron Transfer (OSET) and Energy Transfer (EnT)
+    - ``marcus_types.h``: Shared ``MarcusProject``, ``MarcusMolecule``, ``MarcusState``, ``TddftOptions``, and ``MarcusResult`` data structures
+    - ``marcus_input_gen.h/.cpp``: Generates Step 1 (``opt_freq``, ``NonEq=write``) and Step 2 (equilibrium and non-equilibrium cross-state single-point, ``ExternalIteration,NonEq=read``) Gaussian inputs with DFT and TD-DFT route resolution
+    - ``marcus_calculator.h/.cpp``: Extracts two-level electronic/thermal energies (including ``After PCM``, ``CIS/TDA``, ``TD-HF/TD-DFT``, and ``ThermoInterface`` recalculation), computes reorganization energies (:math:`\lambda_D`, :math:`\lambda_A`, :math:`\lambda`), driving force (:math:`\Delta G`), and symmetric/asymmetric activation barriers
+    - ``marcus_io.h/.cpp``: Manages ``<project>_step_1/`` and ``<project>_step_2/`` directories, checkpoint/input manifests, and formatted barrier reports
+    - ``marcus_auto.h/.cpp``: Automatic workflow (``run_automatic``) executing Step 1 and Step 2 Gaussian jobs sequentially inside a cluster allocation
 
 Key Design Principles
 ---------------------
@@ -225,28 +242,33 @@ Building for Development
 Testing
 -------
 
-**Running Tests:**
+**Running Tests (CMake / CTest):**
 
 .. code-block:: bash
 
-   # Build and run tests
+   # Configure and build Release binary
+   cmake -B build -DCMAKE_BUILD_TYPE=Release
+   cmake --build build -j $(nproc)
+
+   # Run registered CTest integration suites (marcus_report, marcus_auto, high_level)
+   ctest --test-dir build --output-on-failure
+
+   # Run an individual Python test suite directly
+   CCK_BINARY=build/bin/cck python3 tests/high_level/test_high_level.py -v
+   CCK_BINARY=build/bin/cck python3 tests/marcus/test_report.py -v
+
+**AddressSanitizer & Make Quick Test:**
+
+.. code-block:: bash
+
+   # Build with AddressSanitizer via CMake
+   cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON
+   cmake --build build-asan -j $(nproc)
+   CCK_BINARY=build-asan/bin/cck python3 tests/high_level/test_high_level.py -v
+
+   # Or use Makefile targets
+   make debug
    make test
-
-   # Run specific test suite
-   ./test_runner --suite extraction_tests
-
-   # Run with verbose output
-   ./test_runner -v
-
-**Test Coverage:**
-
-.. code-block:: bash
-
-   # Generate coverage report
-   make coverage
-
-   # View coverage in browser
-   firefox coverage_report/index.html
 
 Code Quality Tools
 ------------------
@@ -256,10 +278,10 @@ Code Quality Tools
 .. code-block:: bash
 
    # Run clang-tidy
-   clang-tidy src/core/*.cpp -- -std=c++20 -Isrc
+   clang-tidy src/commands/*.cpp -- -std=c++17 -Isrc
 
    # Run cppcheck
-   cppcheck --enable=all --std=c++20 src/
+   cppcheck --enable=all --std=c++17 src/
 
 **Code Formatting:**
 
@@ -616,7 +638,7 @@ Unit Testing
 .. code-block:: cpp
 
    #include <gtest/gtest.h>
-   #include "core/command_system.h"
+   #include "commands/command_system.h"
 
    class CommandParserTest : public ::testing::Test {
    protected:

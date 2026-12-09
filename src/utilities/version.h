@@ -67,9 +67,9 @@
  * Human-readable version string combining all version components.
  * Format: "vMAJOR.MINOR.PATCH"
  */
-#define COMCHEMKIT_STRING "v0.1.6"
+#define COMCHEMKIT_STRING "v0.1.7"
 
-/** @} */ // end of VersionConstants group
+/** @} */  // end of VersionConstants group
 
 /**
  * @defgroup BuildInfo Build Information
@@ -85,9 +85,11 @@
 /**
  * @brief Brief description of the application's purpose
  */
-#define COMCHEMKIT_DESCRIPTION "Multi-function toolkit for computational chemistry: input creation, data extraction, thermodynamics calculation, and job management"
+#define COMCHEMKIT_DESCRIPTION                                                                                         \
+    "Multi-function toolkit for computational chemistry: input creation, data extraction, thermodynamics "             \
+    "calculation, and job management"
 
-/** @} */ // end of BuildInfo group
+/** @} */  // end of BuildInfo group
 
 /**
  * @defgroup AuthorInfo Author and Copyright Information
@@ -110,13 +112,14 @@
  */
 #define COMCHEMKIT_REPOSITORY "https://github.com/lenhanpham/ComChemKit"
 
-/** @} */ // end of AuthorInfo group
+/** @} */  // end of AuthorInfo group
 
 /**
  * @namespace ComChemKit
  * @brief Main namespace containing version utilities and functions
  */
-namespace ComChemKit {
+namespace ComChemKit
+{
     /**
      * @defgroup VersionFunctions Version Utility Functions
      * @brief Functions for retrieving and manipulating version information
@@ -130,7 +133,8 @@ namespace ComChemKit {
      * Returns just the version number without application name or other metadata.
      * Useful for version comparisons and logging where only the version is needed.
      */
-    inline std::string get_version() {
+    inline std::string get_version()
+    {
         return std::string(COMCHEMKIT_STRING);
     }
 
@@ -141,9 +145,9 @@ namespace ComChemKit {
      * Returns a combination of the application name and version suitable for
      * display in headers, about dialogs, or command-line version output.
      */
-    inline std::string get_full_version() {
-        return std::string(COMCHEMKIT_NAME) + " " +
-               std::string(COMCHEMKIT_STRING);
+    inline std::string get_full_version()
+    {
+        return std::string(COMCHEMKIT_NAME) + " " + std::string(COMCHEMKIT_STRING);
     }
 
     /**
@@ -158,11 +162,10 @@ namespace ComChemKit {
      *
      * Suitable for detailed version displays or help output.
      */
-    inline std::string get_version_info() {
-        return std::string(COMCHEMKIT_NAME) + " " +
-               std::string(COMCHEMKIT_STRING) + "\n" +
-               std::string(COMCHEMKIT_DESCRIPTION) + "\n" +
-               std::string(COMCHEMKIT_COPYRIGHT) + "\n" +
+    inline std::string get_version_info()
+    {
+        return std::string(COMCHEMKIT_NAME) + " " + std::string(COMCHEMKIT_STRING) + "\n" +
+               std::string(COMCHEMKIT_DESCRIPTION) + "\n" + std::string(COMCHEMKIT_COPYRIGHT) + "\n" +
                std::string(COMCHEMKIT_REPOSITORY);
     }
 
@@ -173,9 +176,9 @@ namespace ComChemKit {
      * Returns a concise single-line string suitable for program headers
      * or banner displays. Contains application name, version, and author.
      */
-    inline std::string get_header_info() {
-        return std::string(COMCHEMKIT_NAME) + " " +
-               std::string(COMCHEMKIT_STRING) + " developed by " +
+    inline std::string get_header_info()
+    {
+        return std::string(COMCHEMKIT_NAME) + " " + std::string(COMCHEMKIT_STRING) + " developed by " +
                std::string(COMCHEMKIT_AUTHOR);
     }
 
@@ -195,15 +198,20 @@ namespace ComChemKit {
      *       - Minor version compared only if major versions equal
      *       - Patch version compared only if major and minor versions equal
      */
-    inline bool is_version_at_least(int major, int minor, int patch = 0) {
-        if (COMCHEMKIT_MAJOR > major) return true;
-        if (COMCHEMKIT_MAJOR < major) return false;
-        if (COMCHEMKIT_MINOR > minor) return true;
-        if (COMCHEMKIT_MINOR < minor) return false;
+    inline bool is_version_at_least(int major, int minor, int patch = 0)
+    {
+        if (COMCHEMKIT_MAJOR > major)
+            return true;
+        if (COMCHEMKIT_MAJOR < major)
+            return false;
+        if (COMCHEMKIT_MINOR > minor)
+            return true;
+        if (COMCHEMKIT_MINOR < minor)
+            return false;
         return COMCHEMKIT_PATCH >= patch;
     }
 
-    /** @} */ // end of VersionFunctions group
-}
+    /** @} */  // end of VersionFunctions group
+}  // namespace ComChemKit
 
-#endif // VERSION_H
+#endif  // VERSION_H

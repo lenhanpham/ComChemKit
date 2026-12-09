@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cctype>
 #include <thread>
 #include <filesystem>
 #include <atomic>
@@ -27,6 +28,34 @@ namespace {
  */
 int default_sort_column_for(CommandType cmd_type) {
     return cmd_type == CommandType::HIGH_LEVEL_AU ? 8 : 2;
+}
+
+/**
+ * @brief Discover matching high-level log files in the current directory in a single pass.
+ *
+ * Mirrors the default ".log" -> {".log", ".out"} case-insensitive discovery rule
+ * used across ComChemKit while honoring --batch-size and --max-file-size.
+ *
+ * @param context Active CLI command context.
+ * @return Sorted list of matching filenames in the current working directory.
+ */
+std::vector<std::string> discover_high_level_files(const CommandContext& context) {
+    const bool is_log_ext =
+        (context.extension.length() == 4 &&
+         std::tolower(static_cast<unsigned char>(context.extension[1])) == 'l' &&
+         std::tolower(static_cast<unsigned char>(context.extension[2])) == 'o' &&
+         std::tolower(static_cast<unsigned char>(context.extension[3])) == 'g');
+
+    if (is_log_ext) {
+        const std::vector<std::string> extensions = {".log", ".out"};
+        return (context.batch_size > 0)
+                   ? findLogFiles(extensions, context.max_file_size_mb, context.batch_size)
+                   : findLogFiles(extensions, context.max_file_size_mb);
+    }
+
+    return (context.batch_size > 0)
+               ? findLogFiles(context.extension, context.max_file_size_mb, context.batch_size)
+               : findLogFiles(context.extension, context.max_file_size_mb);
 }
 }  // namespace
 
@@ -357,11 +386,11 @@ int HighLevelCommand::execute(const CommandContext& context) {
 
 int HighLevelCommand::execute_kj(const CommandContext& context)
 {
-
     try
     {
-        // Validate that we're in a high-level directory
-        if (!HighLevelEnergyUtils::is_valid_high_level_directory(context.extension, context.max_file_size_mb))
+        // Single-pass directory discovery + parent directory validation
+        const std::vector<std::string> filtered_files = discover_high_level_files(context);
+        if (filtered_files.empty() || !std::filesystem::exists("../"))
         {
             std::cerr << "Error: This command must be run from a directory containing high-level .log files"
                       << std::endl;
@@ -369,29 +398,10 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
             return 1;
         }
 
-        // Find and count log files using batch processing if specified
-        std::vector<std::string> log_files;
-        if (context.batch_size > 0)
-        {
-            log_files = findLogFiles(context.extension, context.max_file_size_mb, context.batch_size);
-        }
-        else
-        {
-            log_files = findLogFiles(context.extension, context.max_file_size_mb);
-        }
-        std::vector<std::string> filtered_files;
-        std::copy_if(log_files.begin(),
-                     log_files.end(),
-                     std::back_inserter(filtered_files),
-                     [&context](const std::string& file) {
-                         return file.find(context.extension) != std::string::npos;
-                     });
-
         if (!context.quiet)
         {
             std::cout << "Found " << filtered_files.size() << " " << context.extension << " files" << std::endl;
 
-            // Debug thread calculation with detailed reasoning
             unsigned int hardware_cores = std::thread::hardware_concurrency();
             std::cout << "System: " << hardware_cores << " cores detected" << std::endl;
             std::cout << "Requested: " << context.requested_threads << " threads";
@@ -401,7 +411,6 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
             }
             std::cout << std::endl;
 
-            // Show environment
             if (context.job_resources.scheduler_type != SchedulerType::NONE)
             {
                 std::cout << "Environment: "
@@ -414,14 +423,14 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
             }
         }
 
-        // Create enhanced processing context
         double concentration_m = static_cast<double>(concentration) / 1000.0;
 
-        // Determine optimal thread count for high-level processing
         unsigned int requested_threads =
             context.requested_threads > 0
                 ? context.requested_threads
-                : calculateSafeThreadCount(context.requested_threads, 100, context.job_resources);
+                : calculateSafeThreadCount(context.requested_threads,
+                                           static_cast<unsigned int>(filtered_files.size()),
+                                           context.job_resources);
         unsigned int thread_count = std::min(requested_threads, static_cast<unsigned int>(filtered_files.size()));
 
         if (!context.quiet)
@@ -435,7 +444,6 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
             std::cout << "Max file size limit: " << context.max_file_size_mb << " MB" << std::endl;
         }
 
-        // Create processing context with resource management using ALL CommandContext parameters
         JobResources job_resources;
         job_resources.allocated_memory_mb = memory_limit_mb > 0
                                                 ? memory_limit_mb
@@ -457,27 +465,20 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
                                                                       context.extension,
                                                                       context.max_file_size_mb,
                                                                       job_resources);
+        processing_context->memory_monitor->set_memory_limit(job_resources.allocated_memory_mb);
 
-        // Create enhanced high-level energy calculator (KJ format)
         HighLevelEnergyCalculator calculator(
             processing_context, temp, concentration_m, sort_column, false);
         calculator.set_use_input_temp(use_input_temp);
+        calculator.set_use_input_pressure(use_input_pressure);
         calculator.set_use_input_concentration(use_input_concentration);
         calculator.set_low_vib_method(low_vib_method);
         calculator.set_ravib(ravib);
 
-        // Use parallel processing for better performance
-        std::vector<HighLevelEnergyData> results;
-        if (thread_count > 1)
-        {
-            results = calculator.process_directory_parallel(context.extension, thread_count, context.quiet);
-        }
-        else
-        {
-            results = calculator.process_directory(context.extension);
-        }
+        // Pass pre-discovered files directly to avoid re-scanning the directory
+        std::vector<HighLevelEnergyData> results = calculator.process_files_with_limits(
+            filtered_files, thread_count, job_resources.allocated_memory_mb, context.quiet);
 
-        // Check for errors during processing
         if (processing_context->error_collector->has_errors())
         {
             auto errors = processing_context->error_collector->get_errors();
@@ -491,7 +492,6 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
             }
         }
 
-        // Display warnings if any
         auto warnings = processing_context->error_collector->get_warnings();
         if (!warnings.empty() && !context.quiet)
         {
@@ -517,7 +517,6 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
                       << std::endl;
         }
 
-        // Print results based on output format
         if (output_format == "csv")
         {
             calculator.print_gibbs_csv_format(results, context.quiet);
@@ -527,7 +526,6 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
             calculator.print_gibbs_format_dynamic(results, context.quiet);
         }
 
-        // Save results to file
         std::string file_extension = (output_format == "csv") ? ".csv" : ".results";
         std::string output_filename =
             HighLevelEnergyUtils::get_current_directory_name() + "-highLevel-kJ" + file_extension;
@@ -535,7 +533,6 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
         std::ofstream output_file(output_filename);
         if (output_file.is_open())
         {
-            // Print results to file (include metadata)
             if (output_format == "csv")
             {
                 calculator.print_gibbs_csv_format(results, false, &output_file);
@@ -550,7 +547,6 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
             {
                 std::cout << "\nResults saved to: " << output_filename << std::endl;
 
-                // Print resource usage summary
                 auto peak_memory = processing_context->memory_monitor->get_peak_usage();
                 std::cout << "Peak memory usage: " << formatMemorySize(peak_memory) << std::endl;
             }
@@ -576,11 +572,11 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
 
 int HighLevelCommand::execute_au(const CommandContext& context)
 {
-
     try
     {
-        // Validate that we're in a high-level directory
-        if (!HighLevelEnergyUtils::is_valid_high_level_directory(context.extension, context.max_file_size_mb))
+        // Single-pass directory discovery + parent directory validation
+        const std::vector<std::string> filtered_files = discover_high_level_files(context);
+        if (filtered_files.empty() || !std::filesystem::exists("../"))
         {
             std::cerr << "Error: This command must be run from a directory containing high-level .log files"
                       << std::endl;
@@ -588,29 +584,10 @@ int HighLevelCommand::execute_au(const CommandContext& context)
             return 1;
         }
 
-        // Find and count log files using batch processing if specified
-        std::vector<std::string> log_files;
-        if (context.batch_size > 0)
-        {
-            log_files = findLogFiles(context.extension, context.max_file_size_mb, context.batch_size);
-        }
-        else
-        {
-            log_files = findLogFiles(context.extension, context.max_file_size_mb);
-        }
-        std::vector<std::string> filtered_files;
-        std::copy_if(log_files.begin(),
-                     log_files.end(),
-                     std::back_inserter(filtered_files),
-                     [&context](const std::string& file) {
-                         return file.find(context.extension) != std::string::npos;
-                     });
-
         if (!context.quiet)
         {
             std::cout << "Found " << filtered_files.size() << " " << context.extension << " files" << std::endl;
 
-            // Debug thread calculation with detailed reasoning
             unsigned int hardware_cores = std::thread::hardware_concurrency();
             std::cout << "System: " << hardware_cores << " cores detected" << std::endl;
             std::cout << "Requested: " << context.requested_threads << " threads";
@@ -620,7 +597,6 @@ int HighLevelCommand::execute_au(const CommandContext& context)
             }
             std::cout << std::endl;
 
-            // Show environment
             if (context.job_resources.scheduler_type != SchedulerType::NONE)
             {
                 std::cout << "Environment: "
@@ -633,14 +609,14 @@ int HighLevelCommand::execute_au(const CommandContext& context)
             }
         }
 
-        // Create enhanced processing context
         double concentration_m = static_cast<double>(concentration) / 1000.0;
 
-        // Determine optimal thread count for high-level processing
         unsigned int requested_threads =
             context.requested_threads > 0
                 ? context.requested_threads
-                : calculateSafeThreadCount(context.requested_threads, 100, context.job_resources);
+                : calculateSafeThreadCount(context.requested_threads,
+                                           static_cast<unsigned int>(filtered_files.size()),
+                                           context.job_resources);
         unsigned int thread_count = std::min(requested_threads, static_cast<unsigned int>(filtered_files.size()));
 
         if (!context.quiet)
@@ -654,7 +630,6 @@ int HighLevelCommand::execute_au(const CommandContext& context)
             std::cout << "Max file size limit: " << context.max_file_size_mb << " MB" << std::endl;
         }
 
-        // Create processing context with resource management using ALL CommandContext parameters
         JobResources job_resources;
         job_resources.allocated_memory_mb = memory_limit_mb > 0
                                                 ? memory_limit_mb
@@ -667,32 +642,29 @@ int HighLevelCommand::execute_au(const CommandContext& context)
                       << std::endl;
         }
 
-        auto processing_context = std::make_shared<ProcessingContext>(temp, pressure, concentration, use_input_temp, use_input_pressure,
+        auto processing_context = std::make_shared<ProcessingContext>(temp,
+                                                                      pressure,
+                                                                      concentration,
+                                                                      use_input_temp,
+                                                                      use_input_pressure,
                                                                       thread_count,
                                                                       context.extension,
                                                                       context.max_file_size_mb,
                                                                       job_resources);
+        processing_context->memory_monitor->set_memory_limit(job_resources.allocated_memory_mb);
 
-        // Create enhanced high-level energy calculator (AU format)
         HighLevelEnergyCalculator calculator(
             processing_context, temp, concentration_m, sort_column, true);
         calculator.set_use_input_temp(use_input_temp);
+        calculator.set_use_input_pressure(use_input_pressure);
         calculator.set_use_input_concentration(use_input_concentration);
         calculator.set_low_vib_method(low_vib_method);
         calculator.set_ravib(ravib);
 
-        // Use parallel processing for better performance
-        std::vector<HighLevelEnergyData> results;
-        if (thread_count > 1)
-        {
-            results = calculator.process_directory_parallel(context.extension, thread_count, context.quiet);
-        }
-        else
-        {
-            results = calculator.process_directory(context.extension);
-        }
+        // Pass pre-discovered files directly to avoid re-scanning the directory
+        std::vector<HighLevelEnergyData> results = calculator.process_files_with_limits(
+            filtered_files, thread_count, job_resources.allocated_memory_mb, context.quiet);
 
-        // Check for errors during processing
         if (processing_context->error_collector->has_errors())
         {
             auto errors = processing_context->error_collector->get_errors();
@@ -706,7 +678,6 @@ int HighLevelCommand::execute_au(const CommandContext& context)
             }
         }
 
-        // Display warnings if any
         auto warnings = processing_context->error_collector->get_warnings();
         if (!warnings.empty() && !context.quiet)
         {
@@ -732,7 +703,6 @@ int HighLevelCommand::execute_au(const CommandContext& context)
                       << std::endl;
         }
 
-        // Print results based on output format
         if (output_format == "csv")
         {
             calculator.print_components_csv_format(results, context.quiet);
@@ -742,7 +712,6 @@ int HighLevelCommand::execute_au(const CommandContext& context)
             calculator.print_components_format_dynamic(results, context.quiet);
         }
 
-        // Save results to file
         std::string file_extension = (output_format == "csv") ? ".csv" : ".results";
         std::string output_filename =
             HighLevelEnergyUtils::get_current_directory_name() + "-highLevel-au" + file_extension;
@@ -750,7 +719,6 @@ int HighLevelCommand::execute_au(const CommandContext& context)
         std::ofstream output_file(output_filename);
         if (output_file.is_open())
         {
-            // Print results to file (include metadata)
             if (output_format == "csv")
             {
                 calculator.print_components_csv_format(results, false, &output_file);
@@ -765,7 +733,6 @@ int HighLevelCommand::execute_au(const CommandContext& context)
             {
                 std::cout << "\nResults saved to: " << output_filename << std::endl;
 
-                // Print resource usage summary
                 auto peak_memory = processing_context->memory_monitor->get_peak_usage();
                 std::cout << "Peak memory usage: " << formatMemorySize(peak_memory) << std::endl;
             }
