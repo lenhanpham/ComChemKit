@@ -1,246 +1,605 @@
+/**
+ * @file high_level_energy.cpp
+ * @brief High-throughput single-pass implementation of high-level energy calculations
+ * @author Le Nhan Pham
+ * @date 2025
+ *
+ * Implements single-pass 128 KB chunked std::string_view streaming and lock-free
+ * dynamic work-stealing for high-kj, high-au, and extract-au calculations.
+ */
+
 #include "high_level/high_level_energy.h"
 #include "extraction/qc_extractor.h"
 #include "thermo/thermo.h"
 #include "utilities/metadata.h"
+#include "utilities/utils.h"
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
-#include <regex>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#if HAS_EXECUTION_POLICIES
+    #include <execution>
+#endif
+
 extern std::atomic<bool> g_shutdown_requested;
 
-// System-specific headers for memory detection
 #ifdef _WIN32
+    #define WIN32_LEAN_AND_MEAN
     #include <windows.h>
-// Note: GlobalMemoryStatusEx is available through windows.h (kernel32.dll)
-// psapi.h is not needed for this function
 #else
     #include <sys/sysinfo.h>
     #include <unistd.h>
 #endif
 
-// =============================================================================
-// ThreadPool Implementation
-// =============================================================================
-
-/**
- * @brief ThreadPool constructor implementation
- */
-ThreadPool::ThreadPool(size_t num_threads)
+namespace
 {
-    for (size_t i = 0; i < num_threads; ++i)
+    /// Per-thread sequential read chunk size (128 KB minimizes read() syscalls while staying L2-resident).
+    constexpr size_t STREAM_CHUNK_BYTES = 128 * 1024;
+
+    /// Backward read window for EOF status extraction on multi-chunk files (4 KB holds ~55 Gaussian lines).
+    constexpr std::streamoff TAIL_WINDOW_BYTES = 4096;
+
+    /// Number of trailing lines inspected for job termination status.
+    constexpr size_t STATUS_TAIL_LINES = 10;
+
+    /**
+     * @brief Strip leading ASCII spaces and horizontal tabs from a string_view.
+     */
+    inline std::string_view ltrim_sv(std::string_view sv) noexcept
     {
-        workers_.emplace_back([this] {
-            for (;;)
+        size_t i = 0;
+        while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t'))
+        {
+            ++i;
+        }
+        return sv.substr(i);
+    }
+
+    /**
+     * @brief Fast prefix check on string_view without exceptions.
+     */
+    inline bool starts_with_sv(std::string_view sv, std::string_view prefix) noexcept
+    {
+        return sv.size() >= prefix.size() && std::memcmp(sv.data(), prefix.data(), prefix.size()) == 0;
+    }
+
+    /**
+     * @brief Parse a floating-point token from a string_view with zero heap allocations.
+     *
+     * Uses C++17 std::from_chars when floating-point charconv is supported by the
+     * standard library, falling back to a 64-byte stack buffer + std::strtod for
+     * older cluster toolchains (e.g. GCC 9/10) or Fortran 'D'/'d' exponents.
+     *
+     * @param tok Whitespace-trimmed numeric token.
+     * @param out Parsed finite double value on success.
+     * @return true if the entire token parsed to a finite double, false otherwise.
+     */
+    inline bool parse_double_sv(std::string_view tok, double& out) noexcept
+    {
+        if (tok.empty() || tok.size() >= 63)
+        {
+            return false;
+        }
+
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+        if (tok.find_first_of("Dd") == std::string_view::npos)
+        {
+            std::string_view clean = tok;
+            if (clean.front() == '+')
             {
-                std::function<void()> task;
-
-                {
-                    std::unique_lock<std::mutex> lock(queue_mutex_);
-                    condition_.wait(lock, [this] {
-                        return stop_flag_ || !tasks_.empty();
-                    });
-
-                    if (stop_flag_ && tasks_.empty())
-                    {
-                        return;
-                    }
-
-                    task = std::move(tasks_.front());
-                    tasks_.pop();
-                }
-
-                active_tasks_.fetch_add(1);
-                try
-                {
-                    task();
-                }
-                catch (...)
-                {
-                    // Task exceptions are handled by the future mechanism
-                }
-                active_tasks_.fetch_sub(1);
+                clean.remove_prefix(1);
             }
-        });
-    }
-}
+            if (!clean.empty())
+            {
+                double val        = 0.0;
+                auto [ptr, ec]    = std::from_chars(clean.data(), clean.data() + clean.size(), val);
+                if (ec == std::errc{} && ptr == clean.data() + clean.size() && std::isfinite(val))
+                {
+                    out = val;
+                    return true;
+                }
+            }
+            return false;
+        }
+#endif
 
-/**
- * @brief ThreadPool destructor implementation
- */
-ThreadPool::~ThreadPool()
-{
-    {
-        std::unique_lock<std::mutex> lock(queue_mutex_);
-        stop_flag_.store(true);
-    }
-    condition_.notify_all();
-
-    for (std::thread& worker : workers_)
-    {
-        if (worker.joinable())
+        char buf[64];
+        for (size_t i = 0; i < tok.size(); ++i)
         {
-            worker.join();
+            const char c = tok[i];
+            buf[i]       = (c == 'D' || c == 'd') ? 'E' : c;
+        }
+        buf[tok.size()] = '\0';
+
+        char*  endptr = nullptr;
+        double val    = std::strtod(buf, &endptr);
+        if (endptr == buf + tok.size() && std::isfinite(val))
+        {
+            out = val;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * @brief Extract the 1-based Nth whitespace-delimited token from a line and parse it as double.
+     *
+     * @param line Input line view.
+     * @param field_1based 1-based field index (matching awk $N / istringstream token count).
+     * @param out Parsed double output.
+     * @return true if the token exists and parsed to a finite double.
+     */
+    inline bool extract_nth_double(std::string_view line, int field_1based, double& out) noexcept
+    {
+        size_t       pos = 0;
+        const size_t n   = line.size();
+        int          idx = 0;
+
+        while (pos < n)
+        {
+            while (pos < n && (line[pos] == ' ' || line[pos] == '\t'))
+            {
+                ++pos;
+            }
+            if (pos >= n)
+            {
+                break;
+            }
+            const size_t start = pos;
+            while (pos < n && line[pos] != ' ' && line[pos] != '\t')
+            {
+                ++pos;
+            }
+            if (++idx == field_1based)
+            {
+                return parse_double_sv(line.substr(start, pos - start), out);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief Match "Kelvin.\\s+Pressure" without std::regex overhead.
+     */
+    inline bool has_kelvin_pressure(std::string_view line) noexcept
+    {
+        const size_t k = line.find("Kelvin.");
+        if (k == std::string_view::npos)
+        {
+            return false;
+        }
+        size_t p = k + 7;
+        if (p >= line.size() || (line[p] != ' ' && line[p] != '\t'))
+        {
+            return false;
+        }
+        while (p < line.size() && (line[p] == ' ' || line[p] == '\t'))
+        {
+            ++p;
+        }
+        return starts_with_sv(line.substr(p), "Pressure");
+    }
+
+    /**
+     * @brief Scan a "Frequencies -- ..." line and update the minimum vibrational frequency.
+     *
+     * Matches the exact token delimiter "--" (ignoring "---" HPModes lines).
+     */
+    inline void scan_frequencies_line(std::string_view line, double& min_freq, bool& has_freq) noexcept
+    {
+        size_t       pos             = 0;
+        const size_t n               = line.size();
+        bool         after_delimiter = false;
+
+        while (pos < n)
+        {
+            while (pos < n && (line[pos] == ' ' || line[pos] == '\t'))
+            {
+                ++pos;
+            }
+            if (pos >= n)
+            {
+                break;
+            }
+            const size_t start = pos;
+            while (pos < n && line[pos] != ' ' && line[pos] != '\t')
+            {
+                ++pos;
+            }
+            const std::string_view tok = line.substr(start, pos - start);
+            if (!after_delimiter)
+            {
+                if (tok == "--")
+                {
+                    after_delimiter = true;
+                }
+            }
+            else
+            {
+                double val = 0.0;
+                if (parse_double_sv(tok, val))
+                {
+                    if (!has_freq || val < min_freq)
+                    {
+                        min_freq = val;
+                        has_freq = true;
+                    }
+                }
+            }
         }
     }
-}
 
-// Template method implementation moved to header file for proper instantiation
-
-/**
- * @brief Wait for all tasks to complete implementation
- */
-void ThreadPool::wait_for_completion()
-{
-    while (active_tasks_.load() > 0 || !tasks_.empty())
+    /**
+     * @brief Evaluate Gaussian termination status from a string_view containing the last N lines.
+     *
+     * Replicates determine_job_status() rules:
+     * - "Normal" in last N lines -> "DONE"
+     * - "Error" (without "Error on", e.g. PCM polarization charge diagnostic) -> "ERROR"
+     * - Otherwise -> "UNDONE"
+     */
+    std::string evaluate_status_from_tail_lines(std::string_view tail_lines)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-}
-
-// =============================================================================
-// Pre-compiled Regex Patterns for Performance
-// =============================================================================
-
-struct RegexPatterns
-{
-    std::regex scf_done{"SCF Done"};
-    std::regex cis_energy{"Total Energy, E\\(CIS"};
-    std::regex pcm_correction{"After PCM corrections, the energy is"};
-    std::regex clr_correction{"Total energy after correction"};
-    std::regex zero_point{"Zero-point correction"};
-    std::regex thermal_enthalpy{"Thermal correction to Enthalpy"};
-    std::regex thermal_gibbs{"Thermal correction to Gibbs Free Energy"};
-    std::regex thermal_energy{"Thermal correction to Energy"};
-    std::regex entropy_total{"Total\\s+S"};
-    std::regex temperature_pattern{"Kelvin\\.\\s+Pressure"};
-    std::regex frequencies_pattern{"Frequencies"};
-    std::regex normal_termination{"Normal"};
-    std::regex error_pattern{"Error"};
-    std::regex error_on_pattern{"Error on"};
-    std::regex scrf_pattern{"scrf"};
-
-    static RegexPatterns& get_instance()
-    {
-        static RegexPatterns instance;
-        return instance;
-    }
-
-private:
-    RegexPatterns() = default;
-};
-
-// =============================================================================
-// File Content Cache for Reducing I/O
-// =============================================================================
-
-class FileContentCache
-{
-private:
-    mutable std::unordered_map<std::string, std::string> cache_;
-    mutable std::mutex                                   cache_mutex_;
-    size_t                                               max_cache_size_mb_;
-    size_t                                               current_size_bytes_;
-
-public:
-    FileContentCache(size_t max_cache_mb = 500) : max_cache_size_mb_(max_cache_mb), current_size_bytes_(0) {}
-
-    std::string get_or_read(const std::string& filename)
-    {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
-
-        auto it = cache_.find(filename);
-        if (it != cache_.end())
+        if (tail_lines.find("Normal") != std::string_view::npos)
         {
-            return it->second;
+            return "DONE";
         }
 
-        // Read file
+        bool   has_error    = false;
+        bool   has_error_on = false;
+        size_t pos          = 0;
+        while (pos < tail_lines.size())
+        {
+            const size_t nl   = tail_lines.find('\n', pos);
+            const size_t end  = (nl == std::string_view::npos) ? tail_lines.size() : nl;
+            std::string_view line = tail_lines.substr(pos, end - pos);
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.remove_suffix(1);
+            }
+
+            if (line.find("Error") != std::string_view::npos)
+            {
+                has_error = true;
+                if (line.find("Error on") != std::string_view::npos)
+                {
+                    has_error_on = true;
+                }
+            }
+            if (nl == std::string_view::npos)
+            {
+                break;
+            }
+            pos = nl + 1;
+        }
+
+        if (has_error && !has_error_on)
+        {
+            return "ERROR";
+        }
+        return "UNDONE";
+    }
+
+    /**
+     * @brief Extract the last `max_lines` lines from a raw byte window.
+     *
+     * @param window Trailing bytes of the file.
+     * @param is_complete_file True if `window` starts at byte 0 of the file.
+     * @param max_lines Desired number of trailing lines.
+     * @param out_slice Receives the slice spanning the last `max_lines` lines.
+     * @return true if `window` contained all `max_lines` lines (or the entire file).
+     */
+    bool slice_last_n_lines(std::string_view  window,
+                            bool              is_complete_file,
+                            size_t            max_lines,
+                            std::string_view& out_slice) noexcept
+    {
+        if (window.empty())
+        {
+            out_slice = window;
+            return true;
+        }
+
+        std::string_view trimmed = window;
+        if (trimmed.back() == '\n')
+        {
+            trimmed.remove_suffix(1);
+        }
+
+        size_t lines_found = 0;
+        size_t pos         = trimmed.size();
+        while (pos > 0)
+        {
+            --pos;
+            if (trimmed[pos] == '\n')
+            {
+                if (++lines_found == max_lines)
+                {
+                    ++pos;
+                    out_slice = window.substr(pos);
+                    return true;
+                }
+            }
+        }
+
+        if (is_complete_file)
+        {
+            out_slice = window;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * @brief Stream a file sequentially in 128 KB chunks and invoke `on_line(std::string_view)` per line.
+     *
+     * Coordinates file handles via `ProcessingContext::file_manager`, tracks only the
+     * actual 128 KB stream buffer in `MemoryMonitor`, and optionally extracts the
+     * 10-line EOF termination status without re-opening the file.
+     *
+     * @tparam LineFn Callable accepting `std::string_view`.
+     * @param filename Path to file to read.
+     * @param context Optional shared ProcessingContext for handle/memory/error management.
+     * @param has_context Whether `context` is active.
+     * @param out_tail_status Optional pointer receiving "DONE" / "ERROR" / "UNDONE".
+     * @param on_line Callback invoked for every line (CR-stripped).
+     * @return true if file opened and streamed, false if file could not be opened.
+     */
+    template <typename LineFn>
+    bool stream_file_lines(const std::string&                        filename,
+                           const std::shared_ptr<ProcessingContext>& context,
+                           bool                                      has_context,
+                           std::string*                              out_tail_status,
+                           LineFn&&                                  on_line)
+    {
+        std::unique_ptr<FileHandleManager::FileGuard> file_guard;
+        if (has_context && context && context->file_manager)
+        {
+            file_guard = std::make_unique<FileHandleManager::FileGuard>(context->file_manager->acquire());
+            if (!file_guard->is_acquired())
+            {
+                if (context->error_collector)
+                {
+                    context->error_collector->add_warning("No file handles available for: " + filename);
+                }
+                return false;
+            }
+        }
+
         std::ifstream file(filename, std::ios::binary | std::ios::ate);
         if (!file.is_open())
         {
-            return "";
+            return false;
         }
 
-        auto file_size = file.tellg();
+        const std::streamoff raw_size = file.tellg();
+        if (raw_size < 0)
+        {
+            return false;
+        }
+        if (raw_size == 0)
+        {
+            if (out_tail_status)
+            {
+                *out_tail_status = "UNDONE";
+            }
+            return true;
+        }
         file.seekg(0, std::ios::beg);
 
-        // Check cache size limit
-        if (current_size_bytes_ + file_size > max_cache_size_mb_ * 1024 * 1024)
+        const size_t max_size_mb =
+            (has_context && context) ? context->max_file_size_mb : DEFAULT_MAX_FILE_SIZE_MB;
+        const size_t max_bytes = max_size_mb * 1024ULL * 1024ULL;
+        size_t       bytes_remaining = static_cast<size_t>(raw_size);
+        if (bytes_remaining > max_bytes)
         {
-            // Cache is full, don't cache this file
-            std::string content(file_size, '\0');
-            file.read(&content[0], file_size);
-            return content;
+            if (has_context && context && context->error_collector)
+            {
+                context->error_collector->add_warning(
+                    "File too large (" + std::to_string(bytes_remaining / (1024 * 1024)) + "MB > " +
+                    std::to_string(max_size_mb) + "MB), truncating: " + filename);
+            }
+            bytes_remaining = max_bytes;
         }
 
-        std::string content(file_size, '\0');
-        file.read(&content[0], file_size);
+        struct BufferMemoryGuard
+        {
+            std::shared_ptr<MemoryMonitor> monitor;
+            size_t                         bytes;
+            BufferMemoryGuard(std::shared_ptr<MemoryMonitor> m, size_t b) : monitor(std::move(m)), bytes(b)
+            {
+                if (monitor)
+                {
+                    monitor->add_usage(bytes);
+                }
+            }
+            ~BufferMemoryGuard()
+            {
+                if (monitor)
+                {
+                    monitor->remove_usage(bytes);
+                }
+            }
+        };
 
-        // Cache the content
-        cache_[filename] = content;
-        current_size_bytes_ += content.size();
+        std::shared_ptr<MemoryMonitor> mem_mon =
+            (has_context && context) ? context->memory_monitor : nullptr;
+        if (mem_mon && !mem_mon->can_allocate(STREAM_CHUNK_BYTES))
+        {
+            throw std::runtime_error("Insufficient memory to process " + filename);
+        }
+        BufferMemoryGuard mem_guard(mem_mon, STREAM_CHUNK_BYTES);
 
-        return content;
+        thread_local std::vector<char> buf(STREAM_CHUNK_BYTES);
+        if (buf.size() < STREAM_CHUNK_BYTES)
+        {
+            buf.resize(STREAM_CHUNK_BYTES);
+        }
+
+        size_t carry             = 0;
+        size_t chunks_read       = 0;
+        size_t first_chunk_bytes = 0;
+
+        while (bytes_remaining > 0)
+        {
+            if (g_shutdown_requested.load(std::memory_order_relaxed))
+            {
+                throw std::runtime_error("Processing interrupted by shutdown signal");
+            }
+
+            if (carry == buf.size())
+            {
+                buf.resize(buf.size() * 2);
+            }
+
+            const size_t space   = buf.size() - carry;
+            const size_t to_read = std::min(space, bytes_remaining);
+            file.read(buf.data() + carry, static_cast<std::streamsize>(to_read));
+            const auto got = static_cast<size_t>(file.gcount());
+            if (got == 0)
+            {
+                break;
+            }
+
+            bytes_remaining -= got;
+            ++chunks_read;
+            const size_t valid = carry + got;
+            if (chunks_read == 1)
+            {
+                first_chunk_bytes = valid;
+            }
+
+            const char* data       = buf.data();
+            size_t      line_start = 0;
+            while (line_start < valid)
+            {
+                const void* nl_ptr = std::memchr(data + line_start, '\n', valid - line_start);
+                if (!nl_ptr)
+                {
+                    break;
+                }
+                const size_t nl_pos   = static_cast<size_t>(static_cast<const char*>(nl_ptr) - data);
+                size_t       line_len = nl_pos - line_start;
+                if (line_len > 0 && data[line_start + line_len - 1] == '\r')
+                {
+                    --line_len;
+                }
+                on_line(std::string_view(data + line_start, line_len));
+                line_start = nl_pos + 1;
+            }
+
+            carry = valid - line_start;
+            if (carry > 0 && bytes_remaining > 0 && !file.eof())
+            {
+                std::memmove(buf.data(), data + line_start, carry);
+            }
+            else if (carry > 0)
+            {
+                size_t line_len = carry;
+                if (line_len > 0 && data[line_start + line_len - 1] == '\r')
+                {
+                    --line_len;
+                }
+                on_line(std::string_view(data + line_start, line_len));
+                carry = 0;
+            }
+        }
+
+        if (carry > 0)
+        {
+            size_t line_len = carry;
+            if (line_len > 0 && buf[line_len - 1] == '\r')
+            {
+                --line_len;
+            }
+            on_line(std::string_view(buf.data(), line_len));
+            carry = 0;
+        }
+
+        if (out_tail_status)
+        {
+            std::string_view tail_slice;
+            if (chunks_read == 1 &&
+                slice_last_n_lines(
+                    std::string_view(buf.data(), first_chunk_bytes), true, STATUS_TAIL_LINES, tail_slice))
+            {
+                *out_tail_status = evaluate_status_from_tail_lines(tail_slice);
+            }
+            else
+            {
+                const std::streamoff tail_len    = std::min<std::streamoff>(raw_size, TAIL_WINDOW_BYTES);
+                const std::streamoff tail_offset = raw_size - tail_len;
+                file.clear();
+                file.seekg(tail_offset, std::ios::beg);
+                file.read(buf.data(), tail_len);
+                const auto got_tail = static_cast<size_t>(file.gcount());
+
+                if (slice_last_n_lines(
+                        std::string_view(buf.data(), got_tail), tail_offset == 0, STATUS_TAIL_LINES, tail_slice))
+                {
+                    *out_tail_status = evaluate_status_from_tail_lines(tail_slice);
+                }
+                else
+                {
+                    file.close();
+                    const std::string fallback_tail =
+                        Utils::read_file_unified(filename, FileReadMode::TAIL, STATUS_TAIL_LINES);
+                    *out_tail_status = evaluate_status_from_tail_lines(fallback_tail);
+                }
+            }
+        }
+
+        return true;
     }
 
-    void clear()
+    // Delegate header printing to Metadata module
+    void print_header_box(std::ostream& out)
     {
-        std::lock_guard<std::mutex> lock(cache_mutex_);
-        cache_.clear();
-        current_size_bytes_ = 0;
+        out << Metadata::header();
     }
-};
 
-// Global file cache instance
-static FileContentCache g_file_cache(500);  // 500MB cache
+}  // namespace
 
 // =============================================================================
 // HighLevelEnergyCalculator Implementation
 // =============================================================================
 
-// Delegate header printing to Metadata module
-static void print_header_box(std::ostream& out)
-{
-    out << Metadata::header();
-}
-
-// Basic constructor
 HighLevelEnergyCalculator::HighLevelEnergyCalculator(double temp,
                                                      double concentration_m,
                                                      int    sort_column,
                                                      bool   is_au_format)
-    : temperature_(temp), concentration_m_(concentration_m), sort_column_(sort_column), is_au_format_(is_au_format),
-      context_(nullptr), has_context_(false), thread_pool_(nullptr)
-{
-    concentration_mol_m3_ = concentration_m * 1000.0;
-}
+    : temperature_(temp), concentration_m_(concentration_m), concentration_mol_m3_(concentration_m * 1000.0),
+      sort_column_(sort_column), is_au_format_(is_au_format), context_(nullptr), has_context_(false)
+{}
 
-// Enhanced constructor with processing context
 HighLevelEnergyCalculator::HighLevelEnergyCalculator(std::shared_ptr<ProcessingContext> context,
                                                      double                             temp,
                                                      double                             concentration_m,
                                                      int                                sort_column,
                                                      bool                               is_au_format)
-    : temperature_(temp), concentration_m_(concentration_m), sort_column_(sort_column), is_au_format_(is_au_format),
-      context_(context), has_context_(true), thread_pool_(nullptr)
+    : temperature_(temp), concentration_m_(concentration_m), concentration_mol_m3_(concentration_m * 1000.0),
+      sort_column_(sort_column), is_au_format_(is_au_format), context_(std::move(context)), has_context_(true)
 {
-    concentration_mol_m3_ = concentration_m * 1000.0;
-
     if (context_)
     {
-        // Validate the processing context
         if (!validate_processing_context())
         {
             context_->error_collector->add_warning("Processing context validation failed, falling back to basic mode");
@@ -253,48 +612,444 @@ HighLevelEnergyCalculator::HighLevelEnergyCalculator(std::shared_ptr<ProcessingC
     }
 }
 
-// Main calculation function
+bool HighLevelEnergyCalculator::parse_high_level_file_stream(const std::string& filename, HighLevelEnergyData& data)
+{
+    bool        found_scf = false;
+    std::string status    = "UNDONE";
+
+    const bool ok = stream_file_lines(
+        filename, context_, has_context_, &status, [&](std::string_view line) {
+            if (!data.has_scrf && line.find("scrf") != std::string_view::npos)
+            {
+                data.has_scrf = true;
+            }
+
+            const std::string_view t = ltrim_sv(line);
+            if (t.empty())
+            {
+                return;
+            }
+
+            switch (t.front())
+            {
+                case 'S':
+                    if (starts_with_sv(t, "SCF Done"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 5, val))
+                        {
+                            data.scf_high = val;
+                            found_scf     = true;
+                        }
+                    }
+                    break;
+                case 'T':
+                    if (starts_with_sv(t, "Total Energy, E(CIS"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 5, val))
+                        {
+                            data.scf_td_high = val;
+                        }
+                    }
+                    else if (starts_with_sv(t, "Total energy after correction"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 6, val))
+                        {
+                            data.scf_clr_high = val;
+                        }
+                    }
+                    break;
+                case 'A':
+                    if (starts_with_sv(t, "After PCM corrections, the energy is"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 7, val))
+                        {
+                            data.scf_equi_high = val;
+                        }
+                    }
+                    break;
+                default:
+                    break;
+            }
+        });
+
+    if (!ok)
+    {
+        if (has_context_ && context_->error_collector)
+        {
+            context_->error_collector->add_warning("Cannot read file: " + filename);
+        }
+        data.status = "UNKNOWN";
+        return false;
+    }
+
+    if (!found_scf && has_context_ && context_->error_collector)
+    {
+        context_->error_collector->add_warning("Pattern 'SCF Done' not found in: " + filename);
+    }
+
+    data.status = std::move(status);
+    return true;
+}
+
+bool HighLevelEnergyCalculator::parse_low_level_thermal_stream(const std::string&   parent_file,
+                                                               HighLevelEnergyData& data)
+{
+    bool   found_scf  = false;
+    bool   found_zpe  = false;
+    bool   found_tc_h = false;
+    bool   found_tc_g = false;
+    bool   found_tc_e = false;
+    bool   has_freq   = false;
+    double min_freq   = 0.0;
+    double file_temp  = 0.0;
+
+    const bool ok = stream_file_lines(
+        parent_file, context_, has_context_, nullptr, [&](std::string_view line) {
+            const std::string_view t = ltrim_sv(line);
+            if (t.empty())
+            {
+                return;
+            }
+
+            switch (t.front())
+            {
+                case 'S':
+                    if (starts_with_sv(t, "SCF Done"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 5, val))
+                        {
+                            data.scf_low = val;
+                            found_scf    = true;
+                        }
+                    }
+                    break;
+                case 'Z':
+                    if (starts_with_sv(t, "Zero-point correction"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 3, val))
+                        {
+                            data.zpe  = val;
+                            found_zpe = true;
+                        }
+                    }
+                    break;
+                case 'T':
+                    if (starts_with_sv(t, "Thermal correction to "))
+                    {
+                        const std::string_view rest = t.substr(22);
+                        if (starts_with_sv(rest, "Enthalpy"))
+                        {
+                            double val = 0.0;
+                            if (extract_nth_double(t, 5, val))
+                            {
+                                data.tc_enthalpy = val;
+                                found_tc_h       = true;
+                            }
+                        }
+                        else if (starts_with_sv(rest, "Gibbs Free Energy"))
+                        {
+                            double val = 0.0;
+                            if (extract_nth_double(t, 7, val))
+                            {
+                                data.tc_gibbs = val;
+                                found_tc_g    = true;
+                            }
+                        }
+                        else if (starts_with_sv(rest, "Energy"))
+                        {
+                            double val = 0.0;
+                            if (extract_nth_double(t, 5, val))
+                            {
+                                data.tc_energy = val;
+                                found_tc_e     = true;
+                            }
+                        }
+                    }
+                    else if (starts_with_sv(t, "Total Energy, E(CIS"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 5, val))
+                        {
+                            data.scf_td_low = val;
+                        }
+                    }
+                    else if (!use_input_temp_ && starts_with_sv(t, "Temperature") && has_kelvin_pressure(t))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 2, val))
+                        {
+                            file_temp = val;
+                        }
+                    }
+                    break;
+                case 'F':
+                    if (starts_with_sv(t, "Frequencies"))
+                    {
+                        scan_frequencies_line(t, min_freq, has_freq);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        });
+
+    if (!ok)
+    {
+        if (has_context_ && context_->error_collector)
+        {
+            context_->error_collector->add_error("Parent file not found: " + parent_file);
+        }
+        return false;
+    }
+
+    if (has_context_ && context_->error_collector)
+    {
+        if (!found_scf)
+            context_->error_collector->add_warning("Pattern 'SCF Done' not found in: " + parent_file);
+        if (!found_zpe)
+            context_->error_collector->add_warning("Pattern 'Zero-point correction' not found in: " + parent_file);
+        if (!found_tc_h)
+            context_->error_collector->add_warning(
+                "Pattern 'Thermal correction to Enthalpy' not found in: " + parent_file);
+        if (!found_tc_g)
+            context_->error_collector->add_warning(
+                "Pattern 'Thermal correction to Gibbs Free Energy' not found in: " + parent_file);
+        if (!found_tc_e)
+            context_->error_collector->add_warning(
+                "Pattern 'Thermal correction to Energy' not found in: " + parent_file);
+
+        if (data.zpe == 0.0 && data.tc_enthalpy == 0.0 && data.tc_gibbs == 0.0)
+        {
+            context_->error_collector->add_warning("No thermal corrections found in: " + parent_file);
+        }
+    }
+
+    data.final_scf_low    = (data.scf_td_low != 0.0) ? data.scf_td_low : data.scf_low;
+    data.lowest_frequency = has_freq ? min_freq : 0.0;
+
+    if (use_input_temp_)
+    {
+        data.temperature = temperature_;
+    }
+    else if (file_temp > 0.0 && HighLevelEnergyUtils::validate_temperature(file_temp))
+    {
+        data.temperature = file_temp;
+    }
+    else
+    {
+        data.temperature = temperature_;
+        if (has_context_ && context_->error_collector && file_temp > 0.0)
+        {
+            context_->error_collector->add_warning("Invalid temperature (" + std::to_string(file_temp) +
+                                                   ") found in " + parent_file + ", using default");
+        }
+    }
+
+    return true;
+}
+
+bool HighLevelEnergyCalculator::parse_single_file_stream(const std::string& filename, HighLevelEnergyData& data)
+{
+    bool        found_scf  = false;
+    bool        found_zpe  = false;
+    bool        found_tc_h = false;
+    bool        found_tc_g = false;
+    bool        found_tc_e = false;
+    bool        has_freq   = false;
+    double      min_freq   = 0.0;
+    double      file_temp  = 0.0;
+    std::string status     = "UNDONE";
+
+    const bool ok = stream_file_lines(
+        filename, context_, has_context_, &status, [&](std::string_view line) {
+            if (!data.has_scrf && line.find("scrf") != std::string_view::npos)
+            {
+                data.has_scrf = true;
+            }
+
+            const std::string_view t = ltrim_sv(line);
+            if (t.empty())
+            {
+                return;
+            }
+
+            switch (t.front())
+            {
+                case 'S':
+                    if (starts_with_sv(t, "SCF Done"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 5, val))
+                        {
+                            data.scf_high = val;
+                            data.scf_low  = val;
+                            found_scf     = true;
+                        }
+                    }
+                    break;
+                case 'A':
+                    if (starts_with_sv(t, "After PCM corrections, the energy is"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 7, val))
+                        {
+                            data.scf_equi_high = val;
+                        }
+                    }
+                    break;
+                case 'Z':
+                    if (starts_with_sv(t, "Zero-point correction"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 3, val))
+                        {
+                            data.zpe  = val;
+                            found_zpe = true;
+                        }
+                    }
+                    break;
+                case 'T':
+                    if (starts_with_sv(t, "Thermal correction to "))
+                    {
+                        const std::string_view rest = t.substr(22);
+                        if (starts_with_sv(rest, "Enthalpy"))
+                        {
+                            double val = 0.0;
+                            if (extract_nth_double(t, 5, val))
+                            {
+                                data.tc_enthalpy = val;
+                                found_tc_h       = true;
+                            }
+                        }
+                        else if (starts_with_sv(rest, "Gibbs Free Energy"))
+                        {
+                            double val = 0.0;
+                            if (extract_nth_double(t, 7, val))
+                            {
+                                data.tc_gibbs = val;
+                                found_tc_g    = true;
+                            }
+                        }
+                        else if (starts_with_sv(rest, "Energy"))
+                        {
+                            double val = 0.0;
+                            if (extract_nth_double(t, 5, val))
+                            {
+                                data.tc_energy = val;
+                                found_tc_e     = true;
+                            }
+                        }
+                    }
+                    else if (starts_with_sv(t, "Total Energy, E(CIS"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 5, val))
+                        {
+                            data.scf_td_high = val;
+                            data.scf_td_low  = val;
+                        }
+                    }
+                    else if (starts_with_sv(t, "Total energy after correction"))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 6, val))
+                        {
+                            data.scf_clr_high = val;
+                        }
+                    }
+                    else if (!use_input_temp_ && starts_with_sv(t, "Temperature") && has_kelvin_pressure(t))
+                    {
+                        double val = 0.0;
+                        if (extract_nth_double(t, 2, val))
+                        {
+                            file_temp = val;
+                        }
+                    }
+                    break;
+                case 'F':
+                    if (starts_with_sv(t, "Frequencies"))
+                    {
+                        scan_frequencies_line(t, min_freq, has_freq);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        });
+
+    if (!ok)
+    {
+        if (has_context_ && context_->error_collector)
+        {
+            context_->error_collector->add_error("Parent file not found: " + filename);
+        }
+        data.status = "ERROR";
+        return false;
+    }
+
+    if (has_context_ && context_->error_collector)
+    {
+        if (!found_scf)
+            context_->error_collector->add_warning("Pattern 'SCF Done' not found in: " + filename);
+        if (!found_zpe)
+            context_->error_collector->add_warning("Pattern 'Zero-point correction' not found in: " + filename);
+        if (!found_tc_h)
+            context_->error_collector->add_warning(
+                "Pattern 'Thermal correction to Enthalpy' not found in: " + filename);
+        if (!found_tc_g)
+            context_->error_collector->add_warning(
+                "Pattern 'Thermal correction to Gibbs Free Energy' not found in: " + filename);
+        if (!found_tc_e)
+            context_->error_collector->add_warning(
+                "Pattern 'Thermal correction to Energy' not found in: " + filename);
+
+        if (data.zpe == 0.0 && data.tc_enthalpy == 0.0 && data.tc_gibbs == 0.0)
+        {
+            context_->error_collector->add_warning("No thermal corrections found in: " + filename);
+        }
+    }
+
+    data.lowest_frequency = has_freq ? min_freq : 0.0;
+    data.status           = std::move(status);
+
+    if (use_input_temp_)
+    {
+        data.temperature = temperature_;
+    }
+    else if (file_temp > 0.0 && HighLevelEnergyUtils::validate_temperature(file_temp))
+    {
+        data.temperature = file_temp;
+    }
+    else
+    {
+        data.temperature = temperature_;
+        if (has_context_ && context_->error_collector && file_temp > 0.0)
+        {
+            context_->error_collector->add_warning("Invalid temperature (" + std::to_string(file_temp) +
+                                                   ") found in " + filename + ", using default");
+        }
+    }
+
+    return true;
+}
+
 HighLevelEnergyData HighLevelEnergyCalculator::calculate_high_level_energy(const std::string& high_level_file)
 {
     HighLevelEnergyData data(high_level_file);
+    data.temperature = temperature_;
 
     try
     {
-        // Memory guard for large calculations
-        struct MemoryGuard
-        {
-            std::shared_ptr<MemoryMonitor> monitor;
-            size_t                         bytes;
-            MemoryGuard(std::shared_ptr<MemoryMonitor> m, size_t b) : monitor(m), bytes(b)
-            {
-                if (monitor)
-                    monitor->add_usage(bytes);
-            }
-            ~MemoryGuard()
-            {
-                if (monitor)
-                    monitor->remove_usage(bytes);
-            }
-        };
+        // Pass 1: Single-pass stream over high-level electronic energy file (./<file>)
+        parse_high_level_file_stream(high_level_file, data);
 
-        std::unique_ptr<MemoryGuard> memory_guard;
-        if (has_context_ && context_->memory_monitor)
-        {
-            if (!context_->memory_monitor->can_allocate(10 * 1024 * 1024))
-            {  // 10MB safety check
-                throw std::runtime_error("Insufficient memory to process " + high_level_file);
-            }
-            memory_guard = std::make_unique<MemoryGuard>(context_->memory_monitor, 10 * 1024 * 1024);
-        }
-
-        // Extract high-level electronic energies from current directory file
-        data.scf_high    = extract_value_from_file(high_level_file, "SCF Done", 5, -1);
-        data.scf_td_high = extract_value_from_file(high_level_file, "Total Energy, E\\(CIS", 5, -1, false);
-        data.scf_equi_high =
-            extract_value_from_file(high_level_file, "After PCM corrections, the energy is", 7, -1, false);
-        data.scf_clr_high = extract_value_from_file(high_level_file, "Total energy after correction", 6, -1, false);
-
-        // Determine final high-level electronic energy (priority order from bash script)
+        // Priority order: equilibrium PCM > CLR > CIS/TD > SCF Done
         if (data.scf_equi_high != 0.0)
         {
             data.final_scf_high = data.scf_equi_high;
@@ -312,12 +1067,10 @@ HighLevelEnergyData HighLevelEnergyCalculator::calculate_high_level_energy(const
             data.final_scf_high = data.scf_high;
         }
 
-        // Extract low-level thermal data from parent directory.
-        // When the user explicitly specified -t or -c, use the thermo module to recalculate
-        // thermal corrections (tc_gibbs, tc_enthalpy, zpe) at the user-specified temperature.
-        // Without those flags, read pre-calculated values directly from the Gaussian log.
-        std::string parent_file = get_parent_file(high_level_file);
-        bool used_thermo_path = (use_input_temp_ || use_input_concentration_);
+        // Pass 2: Extract low-level thermal data + lowest frequency from parent directory (../<file>).
+        // Invoke OpenThermo recalculation when -T, -P, or -conc was specified by the user.
+        const std::string parent_file      = get_parent_file(high_level_file);
+        const bool        used_thermo_path = (use_input_temp_ || use_input_pressure_ || use_input_concentration_);
         if (used_thermo_path)
         {
             if (!extract_low_level_thermal_data_thermo(parent_file, data))
@@ -327,23 +1080,17 @@ HighLevelEnergyData HighLevelEnergyCalculator::calculate_high_level_energy(const
         }
         else
         {
-            if (!extract_low_level_thermal_data(parent_file, data))
+            if (!parse_low_level_thermal_stream(parent_file, data))
             {
                 throw std::runtime_error("Failed to extract thermal data from " + parent_file);
             }
         }
 
-        // Calculate derived quantities
-        data.tc_only  = calculate_thermal_only(data.tc_energy, data.zpe);
-        data.ts_value = data.tc_enthalpy - data.tc_gibbs;
-
-        // Calculate final thermodynamic quantities
+        // Derived thermodynamic quantities
+        data.tc_only          = calculate_thermal_only(data.tc_energy, data.zpe);
+        data.ts_value         = data.tc_enthalpy - data.tc_gibbs;
         data.enthalpy_hartree = data.final_scf_high + data.tc_enthalpy;
         data.gibbs_hartree    = data.final_scf_high + data.tc_gibbs;
-
-        // Check for SCRF and apply phase correction
-        std::string file_content = has_context_ ? safe_read_file(high_level_file) : read_file_content(high_level_file);
-        data.has_scrf            = (file_content.find("scrf") != std::string::npos);
 
         if (data.has_scrf)
         {
@@ -357,19 +1104,9 @@ HighLevelEnergyData HighLevelEnergyCalculator::calculate_high_level_energy(const
             data.phase_corr_applied      = false;
         }
 
-        // Convert to other units
         data.gibbs_kj_mol = data.gibbs_hartree_corrected * HARTREE_TO_KJ_MOL;
         data.gibbs_ev     = data.gibbs_hartree_corrected * HARTREE_TO_EV;
 
-        // Extract additional data
-        // lowest_frequency is already set when the thermo path was used (lf_cm from the module).
-        if (!used_thermo_path)
-        {
-            data.lowest_frequency = extract_lowest_frequency(parent_file);
-        }
-        data.status = determine_job_status(high_level_file);
-
-        // Validate final data
         if (has_context_ && !HighLevelEnergyUtils::validate_energy_data(data))
         {
             if (context_->error_collector)
@@ -394,46 +1131,33 @@ HighLevelEnergyData HighLevelEnergyCalculator::calculate_high_level_energy(const
     return data;
 }
 
-// Single-file calculation for extract-au: electronic energy + thermal data from the SAME file.
 HighLevelEnergyData HighLevelEnergyCalculator::calculate_single_file_energy(const std::string& file)
 {
     HighLevelEnergyData data(file);
+    data.temperature = temperature_;
 
     try
     {
-        // Memory guard for large calculations
-        struct MemoryGuard
-        {
-            std::shared_ptr<MemoryMonitor> monitor;
-            size_t                         bytes;
-            MemoryGuard(std::shared_ptr<MemoryMonitor> m, size_t b) : monitor(m), bytes(b)
-            {
-                if (monitor)
-                    monitor->add_usage(bytes);
-            }
-            ~MemoryGuard()
-            {
-                if (monitor)
-                    monitor->remove_usage(bytes);
-            }
-        };
+        const std::string prog = ThermoInterface::identify_program(file);
+        const bool        used_thermo_path =
+            (use_input_temp_ || use_input_concentration_ || use_input_pressure_ || prog != "Gaussian");
 
-        std::unique_ptr<MemoryGuard> memory_guard;
-        if (has_context_ && context_->memory_monitor)
+        if (used_thermo_path)
         {
-            if (!context_->memory_monitor->can_allocate(10 * 1024 * 1024))
-            {  // 10MB safety check
-                throw std::runtime_error("Insufficient memory to process " + file);
+            parse_high_level_file_stream(file, data);
+            if (!extract_low_level_thermal_data_thermo(file, data))
+            {
+                throw std::runtime_error("Failed to extract thermal data from " + file);
             }
-            memory_guard = std::make_unique<MemoryGuard>(context_->memory_monitor, 10 * 1024 * 1024);
         }
-
-        // Electronic energy from the SAME file (priority: equi PCM > CLR > CIS/TD > SCF Done).
-        data.scf_high     = extract_value_from_file(file, "SCF Done", 5, -1);
-        data.scf_td_high  = extract_value_from_file(file, "Total Energy, E\\(CIS", 5, -1, false);
-        data.scf_equi_high =
-            extract_value_from_file(file, "After PCM corrections, the energy is", 7, -1, false);
-        data.scf_clr_high = extract_value_from_file(file, "Total energy after correction", 6, -1, false);
+        else
+        {
+            // Fused single-pass scan: extracts electronic, thermal, LowFQ, SCRF, and status in 1 pass
+            if (!parse_single_file_stream(file, data))
+            {
+                throw std::runtime_error("Failed to extract thermal data from " + file);
+            }
+        }
 
         if (data.scf_equi_high != 0.0)
         {
@@ -452,40 +1176,12 @@ HighLevelEnergyData HighLevelEnergyCalculator::calculate_single_file_energy(cons
             data.final_scf_high = data.scf_high;
         }
 
-        // Thermal corrections from the SAME file.
-        // Default: plain string-matching. Recalculate via the thermo module when
-        // the user gave -t/-p/-c, or when the file is non-Gaussian (extract superset trigger).
-        std::string prog = ThermoInterface::identify_program(file);
-        bool        used_thermo_path =
-            (use_input_temp_ || use_input_concentration_ || use_input_pressure_ || prog != "Gaussian");
-        if (used_thermo_path)
-        {
-            if (!extract_low_level_thermal_data_thermo(file, data))
-            {
-                throw std::runtime_error("Failed to extract thermal data from " + file);
-            }
-        }
-        else
-        {
-            if (!extract_low_level_thermal_data(file, data))
-            {
-                throw std::runtime_error("Failed to extract thermal data from " + file);
-            }
-        }
-
-        // For single-file reporting, the low-level reference energy is the same file's energy.
         data.final_scf_low = data.final_scf_high;
 
-        // Derived quantities (identical to high-au).
-        data.tc_only  = calculate_thermal_only(data.tc_energy, data.zpe);
-        data.ts_value = data.tc_enthalpy - data.tc_gibbs;
-
+        data.tc_only          = calculate_thermal_only(data.tc_energy, data.zpe);
+        data.ts_value         = data.tc_enthalpy - data.tc_gibbs;
         data.enthalpy_hartree = data.final_scf_high + data.tc_enthalpy;
         data.gibbs_hartree    = data.final_scf_high + data.tc_gibbs;
-
-        // SCRF check + phase correction on the SAME file (high-au rule).
-        std::string file_content = has_context_ ? safe_read_file(file) : read_file_content(file);
-        data.has_scrf            = (file_content.find("scrf") != std::string::npos);
 
         if (data.has_scrf)
         {
@@ -501,14 +1197,6 @@ HighLevelEnergyData HighLevelEnergyCalculator::calculate_single_file_energy(cons
 
         data.gibbs_kj_mol = data.gibbs_hartree_corrected * HARTREE_TO_KJ_MOL;
         data.gibbs_ev     = data.gibbs_hartree_corrected * HARTREE_TO_EV;
-
-        // lowest_frequency is already set when the thermo path was used (lf_cm from the module).
-        if (!used_thermo_path)
-        {
-            data.lowest_frequency = extract_lowest_frequency(file);
-        }
-        // Status is computed for exit-code purposes only; extract-au tables never print it.
-        data.status = determine_job_status(file);
 
         if (has_context_ && !HighLevelEnergyUtils::validate_energy_data(data))
         {
@@ -534,39 +1222,45 @@ HighLevelEnergyData HighLevelEnergyCalculator::calculate_single_file_energy(cons
     return data;
 }
 
-// Process entire directory
 std::vector<HighLevelEnergyData> HighLevelEnergyCalculator::process_directory(const std::string& extension)
 {
     std::vector<HighLevelEnergyData> results;
 
     try
     {
-        // Use extension and limits from shared ProcessingContext when available
-        const std::string& effective_extension  = has_context_ ? context_->extension : extension;
-        const size_t effective_max_file_size_mb = has_context_ ? context_->max_file_size_mb : DEFAULT_MAX_FILE_SIZE_MB;
+        const std::string& effective_extension = has_context_ ? context_->extension : extension;
+        const size_t       effective_max_file_size_mb =
+            has_context_ ? context_->max_file_size_mb : DEFAULT_MAX_FILE_SIZE_MB;
 
         std::vector<std::string> log_files;
-        // If using default extension (.log), search for both .log and .out files (case-insensitive)
-        bool is_log_ext = (effective_extension.length() == 4 && std::tolower(effective_extension[1]) == 'l' &&
-                           std::tolower(effective_extension[2]) == 'o' && std::tolower(effective_extension[3]) == 'g');
+        const bool               is_log_ext =
+            (effective_extension.length() == 4 &&
+             std::tolower(static_cast<unsigned char>(effective_extension[1])) == 'l' &&
+             std::tolower(static_cast<unsigned char>(effective_extension[2])) == 'o' &&
+             std::tolower(static_cast<unsigned char>(effective_extension[3])) == 'g');
+
         if (is_log_ext)
         {
-            std::vector<std::string> extensions = {".log", ".out", ".LOG", ".OUT", ".Log", ".Out"};
-            log_files                           = findLogFiles(extensions, effective_max_file_size_mb);
+            // findLogFiles() performs case-insensitive extension matching
+            const std::vector<std::string> extensions = {".log", ".out"};
+            log_files                                 = findLogFiles(extensions, effective_max_file_size_mb);
         }
         else
         {
             log_files = findLogFiles(effective_extension, effective_max_file_size_mb);
         }
 
+        results.reserve(log_files.size());
         for (const auto& file : log_files)
         {
-            auto data = is_extract_au_format_ ? calculate_single_file_energy(file)
-                                              : calculate_high_level_energy(file);
-            results.push_back(data);
+            if (g_shutdown_requested.load(std::memory_order_relaxed))
+            {
+                break;
+            }
+            results.push_back(is_extract_au_format_ ? calculate_single_file_energy(file)
+                                                    : calculate_high_level_energy(file));
         }
 
-        // Sort by specified column
         std::sort(results.begin(), results.end(), [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
             return compare_results(a, b, sort_column_);
         });
@@ -594,19 +1288,21 @@ std::vector<HighLevelEnergyData> HighLevelEnergyCalculator::process_directory_pa
 
     try
     {
-        // Use extension and limits from shared ProcessingContext when available
-        const std::string& effective_extension  = has_context_ ? context_->extension : extension;
-        const size_t effective_max_file_size_mb = has_context_ ? context_->max_file_size_mb : DEFAULT_MAX_FILE_SIZE_MB;
+        const std::string& effective_extension = has_context_ ? context_->extension : extension;
+        const size_t       effective_max_file_size_mb =
+            has_context_ ? context_->max_file_size_mb : DEFAULT_MAX_FILE_SIZE_MB;
 
-        // Find all log files using the effective extension
         std::vector<std::string> filtered_files;
-        // If using default extension (.log), search for both .log and .out files (case-insensitive)
-        bool is_log_ext = (effective_extension.length() == 4 && std::tolower(effective_extension[1]) == 'l' &&
-                           std::tolower(effective_extension[2]) == 'o' && std::tolower(effective_extension[3]) == 'g');
+        const bool               is_log_ext =
+            (effective_extension.length() == 4 &&
+             std::tolower(static_cast<unsigned char>(effective_extension[1])) == 'l' &&
+             std::tolower(static_cast<unsigned char>(effective_extension[2])) == 'o' &&
+             std::tolower(static_cast<unsigned char>(effective_extension[3])) == 'g');
+
         if (is_log_ext)
         {
-            std::vector<std::string> extensions = {".log", ".out", ".LOG", ".OUT", ".Log", ".Out"};
-            filtered_files                      = findLogFiles(extensions, effective_max_file_size_mb);
+            const std::vector<std::string> extensions = {".log", ".out"};
+            filtered_files                            = findLogFiles(extensions, effective_max_file_size_mb);
         }
         else
         {
@@ -622,27 +1318,17 @@ std::vector<HighLevelEnergyData> HighLevelEnergyCalculator::process_directory_pa
             return results;
         }
 
-        // Validate and prepare files
-        auto validated_files = validate_and_prepare_files(filtered_files);
-
-        if (validated_files.empty())
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_error("No valid files found for processing");
-            }
-            return results;
-        }
-
-        // Determine optimal thread count
         if (thread_count == 0)
         {
-            size_t available_memory = has_context_ ? context_->memory_monitor->get_max_usage() / (1024 * 1024) : 1024;
-            thread_count            = calculate_optimal_threads(validated_files.size(), available_memory);
+            const size_t available_memory =
+                has_context_ ? context_->memory_monitor->get_max_usage() / (1024 * 1024) : 1024;
+            thread_count = calculate_optimal_threads(filtered_files.size(), available_memory);
         }
 
-        // Process files using enhanced thread pool approach
-        return process_files_with_thread_pool(validated_files, thread_count, 0, quiet);
+        const size_t memory_limit_mb =
+            (has_context_ && context_->memory_monitor) ? context_->memory_monitor->get_max_usage() / (1024 * 1024) : 0;
+
+        return process_files_with_thread_pool(filtered_files, thread_count, memory_limit_mb, quiet);
     }
     catch (const std::exception& e)
     {
@@ -664,38 +1350,38 @@ HighLevelEnergyCalculator::process_files_with_limits(const std::vector<std::stri
                                                      size_t                          memory_limit_mb,
                                                      bool                            quiet)
 {
-
     std::vector<HighLevelEnergyData> results;
-
     if (files.empty())
     {
         return results;
     }
 
-    // Adjust memory limit if needed
-    if (memory_limit_mb == 0 && has_context_)
+    if (memory_limit_mb == 0 && has_context_ && context_->memory_monitor)
     {
         memory_limit_mb = context_->memory_monitor->get_max_usage() / (1024 * 1024);
     }
     else if (memory_limit_mb == 0)
     {
-        memory_limit_mb = 512;  // Default 512MB
+        memory_limit_mb = 512;
     }
 
-    // Ensure we don't exceed system capabilities
-    thread_count = std::min(thread_count, std::thread::hardware_concurrency());
-    thread_count = std::min(thread_count, static_cast<unsigned int>(files.size()));
+    const unsigned int hw_threads = std::max(1u, std::thread::hardware_concurrency());
+    thread_count                  = std::min(thread_count, hw_threads);
+    thread_count                  = std::min(thread_count, static_cast<unsigned int>(files.size()));
 
-    if (thread_count <= 1)
+    if (thread_count <= 1 || files.size() <= 1)
     {
-        // Fall back to sequential processing
+        results.reserve(files.size());
         for (const auto& file : files)
         {
+            if (g_shutdown_requested.load(std::memory_order_relaxed))
+            {
+                break;
+            }
             try
             {
-                auto data = is_extract_au_format_ ? calculate_single_file_energy(file)
-                                                  : calculate_high_level_energy(file);
-                results.push_back(data);
+                results.push_back(is_extract_au_format_ ? calculate_single_file_energy(file)
+                                                        : calculate_high_level_energy(file));
             }
             catch (const std::exception& e)
             {
@@ -705,150 +1391,57 @@ HighLevelEnergyCalculator::process_files_with_limits(const std::vector<std::stri
                 }
             }
         }
-    }
-    else
-    {
-        // Enhanced parallel processing with thread pool
-        if (files.size() > 50)
-        {
-            // Use optimized thread pool for large datasets
-            return process_files_with_thread_pool(files, thread_count, memory_limit_mb, quiet);
-        }
 
-        // Use original approach for smaller datasets to avoid thread pool overhead
-        results.resize(files.size());
-        std::vector<std::thread> workers;
-        std::mutex               results_mutex;
-        std::atomic<size_t>      progress_counter{0};
-        std::atomic<bool>        should_stop{false};
-
-        auto start_time = std::chrono::steady_clock::now();
-
-        // Launch progress monitor
-        std::thread monitor_thread;
-        if (thread_count > 1)
-        {  // Only show progress for parallel processing
-            monitor_thread = std::thread([this, &progress_counter, &should_stop, start_time, files, quiet]() {
-                while (!should_stop.load() && progress_counter.load() < files.size())
-                {
-                    monitor_progress(files.size(), progress_counter, start_time, quiet);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // Faster updates
-                }
-            });
-        }
-
-        // Launch worker threads
-        size_t files_per_thread = files.size() / thread_count;
-        size_t remaining_files  = files.size() % thread_count;
-
-        for (unsigned int i = 0; i < thread_count; ++i)
-        {
-            size_t start_index = i * files_per_thread;
-            size_t end_index   = start_index + files_per_thread;
-
-            // Distribute remaining files
-            if (i < remaining_files)
-            {
-                end_index += 1;
-                start_index += i;
-            }
-            else
-            {
-                start_index += remaining_files;
-                end_index += remaining_files;
-            }
-
-            if (start_index < files.size())
-            {
-                workers.emplace_back(&HighLevelEnergyCalculator::process_files_worker,
-                                     this,
-                                     std::cref(files),
-                                     start_index,
-                                     std::min(end_index, files.size()),
-                                     std::ref(results),
-                                     std::ref(results_mutex),
-                                     std::ref(progress_counter));
-            }
-        }
-
-        // Wait for all workers to complete
-        for (auto& worker : workers)
-        {
-            if (worker.joinable())
-            {
-                worker.join();
-            }
-        }
-
-        // Stop progress monitor
-        should_stop.store(true);
-        if (monitor_thread.joinable())
-        {
-            monitor_thread.join();
-        }
-
-        // Remove any failed results (empty entries)
-        results.erase(std::remove_if(results.begin(),
-                                     results.end(),
-                                     [](const HighLevelEnergyData& data) {
-                                         return data.filename.empty();
-                                     }),
-                      results.end());
+        std::sort(results.begin(), results.end(), [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
+            return compare_results(a, b, sort_column_);
+        });
+        return results;
     }
 
-    // Sort results by specified column
-    std::sort(results.begin(), results.end(), [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
-        return compare_results(a, b, sort_column_);
-    });
-
-    return results;
+    // Unified lock-free dynamic work-stealing execution for all dataset sizes
+    return process_files_with_thread_pool(files, thread_count, memory_limit_mb, quiet);
 }
 
-// Print Gibbs-focused format (first bash script)
+// =============================================================================
+// Output Formatting Implementations
+// =============================================================================
+
 void HighLevelEnergyCalculator::print_gibbs_format(const std::vector<HighLevelEnergyData>& results,
                                                    bool                                    quiet,
                                                    std::ostream*                           output_file)
 {
-    // Use dynamic formatting by default
     print_gibbs_format_dynamic(results, quiet, output_file);
 }
 
-// Print components breakdown format (second bash script)
 void HighLevelEnergyCalculator::print_components_format(const std::vector<HighLevelEnergyData>& results,
                                                         bool                                    quiet,
                                                         std::ostream*                           output_file)
 {
-    // Use dynamic formatting by default
     print_components_format_dynamic(results, quiet, output_file);
 }
 
-// Print Gibbs-focused CSV format (high-kj command)
 void HighLevelEnergyCalculator::print_gibbs_csv_format(const std::vector<HighLevelEnergyData>& results,
                                                        bool                                    quiet,
                                                        std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(get_parent_file(results[0].filename), output_file);
+        print_summary_info(get_parent_file(results[0].filename), output_file, results[0].temperature);
     }
 
-    // CSV header for Gibbs format (matching first bash script output)
     out << "Output,G kJ/mol,G a.u,G eV,LowFQ,Status,PhCorr\n";
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << "\"" << data.filename << "\"," << std::fixed << std::setprecision(6) << data.gibbs_kj_mol << ","
             << std::fixed << std::setprecision(6) << data.gibbs_hartree_corrected << "," << std::fixed
@@ -857,33 +1450,28 @@ void HighLevelEnergyCalculator::print_gibbs_csv_format(const std::vector<HighLev
     }
 }
 
-// Print components breakdown CSV format (high-au command)
 void HighLevelEnergyCalculator::print_components_csv_format(const std::vector<HighLevelEnergyData>& results,
                                                             bool                                    quiet,
                                                             std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(get_parent_file(results[0].filename), output_file);
+        print_summary_info(get_parent_file(results[0].filename), output_file, results[0].temperature);
     }
 
-    // CSV header for components format (matching second bash script output)
     out << "Output,E high a.u,E low a.u,ZPE a.u,TC a.u,TS a.u,H a.u,G a.u,LowFQ,PhaseCorr\n";
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << "\"" << data.filename << "\"," << std::fixed << std::setprecision(6) << data.final_scf_high << ","
             << std::fixed << std::setprecision(6) << data.final_scf_low << "," << std::fixed << std::setprecision(6)
@@ -894,45 +1482,42 @@ void HighLevelEnergyCalculator::print_components_csv_format(const std::vector<Hi
     }
 }
 
-// Print extract-au CSV format (single-file reporting table, no Status column)
 void HighLevelEnergyCalculator::print_extract_au_csv_format(const std::vector<HighLevelEnergyData>& results,
                                                             bool                                    quiet,
                                                             std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(results[0].filename, output_file);
+        print_summary_info(results[0].filename, output_file, results[0].temperature);
     }
 
-    // CSV header for extract-au format (single E column, no Status column)
     out << "Output,E a.u,ZPE a.u,TC a.u,TS a.u,H a.u,G a.u,LowFQ,PhaseCorr\n";
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << "\"" << data.filename << "\"," << std::fixed << std::setprecision(6) << data.final_scf_high << ","
             << std::fixed << std::setprecision(6) << data.zpe << "," << std::fixed << std::setprecision(6)
             << data.tc_only << "," << std::fixed << std::setprecision(6) << data.ts_value << "," << std::fixed
             << std::setprecision(6) << data.enthalpy_hartree << "," << std::fixed << std::setprecision(6)
-            << data.gibbs_hartree_corrected << "," << std::fixed << std::setprecision(2) << data.lowest_frequency
-            << "," << phase_corr << "\n";
+            << data.gibbs_hartree_corrected << "," << std::fixed << std::setprecision(2) << data.lowest_frequency << ","
+            << phase_corr << "\n";
     }
 }
 
+// =============================================================================
+// Extraction & Thermo Helpers
+// =============================================================================
 
-// Optimized helper function with file caching and pre-compiled regex
 double HighLevelEnergyCalculator::extract_value_from_file(const std::string& filename,
                                                           const std::string& pattern,
                                                           int                field_index,
@@ -941,9 +1526,48 @@ double HighLevelEnergyCalculator::extract_value_from_file(const std::string& fil
 {
     try
     {
-        // Use cached file content to avoid redundant I/O
-        std::string file_content = g_file_cache.get_or_read(filename);
-        if (file_content.empty())
+        // Unescape literal regex escapes used by legacy callers (e.g. "E\\(CIS")
+        std::string needle;
+        needle.reserve(pattern.size());
+        bool is_kelvin_pressure = (pattern == "Kelvin\\.\\s+Pressure");
+        if (!is_kelvin_pressure)
+        {
+            for (size_t i = 0; i < pattern.size(); ++i)
+            {
+                if (pattern[i] == '\\' && i + 1 < pattern.size() &&
+                    (pattern[i + 1] == '(' || pattern[i + 1] == ')' || pattern[i + 1] == '.'))
+                {
+                    ++i;
+                }
+                needle.push_back(pattern[i]);
+            }
+        }
+
+        int    match_count = 0;
+        double target_val  = 0.0;
+        bool   has_target  = false;
+
+        const bool ok = stream_file_lines(
+            filename, context_, has_context_, nullptr, [&](std::string_view line) {
+                const bool matched = is_kelvin_pressure ? has_kelvin_pressure(line)
+                                                        : (line.find(needle) != std::string_view::npos);
+                if (!matched)
+                {
+                    return;
+                }
+                ++match_count;
+                if (occurrence == -1 || match_count == occurrence)
+                {
+                    double val = 0.0;
+                    if (extract_nth_double(line, field_index, val))
+                    {
+                        target_val = val;
+                        has_target = true;
+                    }
+                }
+            });
+
+        if (!ok)
         {
             if (has_context_ && context_->error_collector)
             {
@@ -952,71 +1576,7 @@ double HighLevelEnergyCalculator::extract_value_from_file(const std::string& fil
             return 0.0;
         }
 
-        // Get pre-compiled regex pattern
-        const RegexPatterns& patterns  = RegexPatterns::get_instance();
-        const std::regex*    regex_ptr = nullptr;
-
-        // Map pattern strings to pre-compiled regex
-        if (pattern == "SCF Done")
-        {
-            regex_ptr = &patterns.scf_done;
-        }
-        else if (pattern == "Total Energy, E\\(CIS")
-        {
-            regex_ptr = &patterns.cis_energy;
-        }
-        else if (pattern == "After PCM corrections, the energy is")
-        {
-            regex_ptr = &patterns.pcm_correction;
-        }
-        else if (pattern == "Total energy after correction")
-        {
-            regex_ptr = &patterns.clr_correction;
-        }
-        else if (pattern == "Zero-point correction")
-        {
-            regex_ptr = &patterns.zero_point;
-        }
-        else if (pattern == "Thermal correction to Enthalpy")
-        {
-            regex_ptr = &patterns.thermal_enthalpy;
-        }
-        else if (pattern == "Thermal correction to Gibbs Free Energy")
-        {
-            regex_ptr = &patterns.thermal_gibbs;
-        }
-        else if (pattern == "Thermal correction to Energy")
-        {
-            regex_ptr = &patterns.thermal_energy;
-        }
-        else if (pattern == "Total\\s+S")
-        {
-            regex_ptr = &patterns.entropy_total;
-        }
-        else if (pattern == "Kelvin\\.\\s+Pressure")
-        {
-            regex_ptr = &patterns.temperature_pattern;
-        }
-        else
-        {
-            // Fallback to runtime compilation for unknown patterns
-            std::regex runtime_pattern(pattern);
-            regex_ptr = &runtime_pattern;
-        }
-
-        std::vector<std::string> matches;
-        std::istringstream       stream(file_content);
-        std::string              line;
-
-        while (std::getline(stream, line))
-        {
-            if (std::regex_search(line, *regex_ptr))
-            {
-                matches.push_back(line);
-            }
-        }
-
-        if (matches.empty())
+        if (match_count == 0)
         {
             if (warn_if_missing && has_context_ && context_->error_collector)
             {
@@ -1025,38 +1585,7 @@ double HighLevelEnergyCalculator::extract_value_from_file(const std::string& fil
             return 0.0;
         }
 
-        // Get the specified occurrence (-1 means last)
-        std::string target_line;
-        if (occurrence == -1)
-        {
-            target_line = matches.back();
-        }
-        else if (occurrence > 0 && occurrence <= static_cast<int>(matches.size()))
-        {
-            target_line = matches[occurrence - 1];
-        }
-        else
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_warning("Invalid occurrence " + std::to_string(occurrence) +
-                                                       " for pattern '" + pattern + "' in: " + filename);
-            }
-            return 0.0;
-        }
-
-        // Extract the field
-        std::istringstream iss(target_line);
-        std::string        field;
-        for (int i = 0; i < field_index && iss >> field; ++i)
-        {
-            // Continue reading until we reach the desired field
-        }
-
-        if (!field.empty())
-        {
-            return safe_parse_energy(field, filename + " (pattern: " + pattern + ")");
-        }
+        return has_target ? target_val : 0.0;
     }
     catch (const std::exception& e)
     {
@@ -1069,267 +1598,139 @@ double HighLevelEnergyCalculator::extract_value_from_file(const std::string& fil
     return 0.0;
 }
 
-
 bool HighLevelEnergyCalculator::extract_low_level_thermal_data(const std::string&   parent_file,
                                                                HighLevelEnergyData& data)
 {
-    try
-    {
-        // Check if parent file exists
-        if (!file_exists(parent_file))
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_error("Parent file not found: " + parent_file);
-            }
-            return false;
-        }
-
-        // Extract thermal corrections from parent directory file
-        data.scf_low       = extract_value_from_file(parent_file, "SCF Done", 5, -1);
-        data.scf_td_low    = extract_value_from_file(parent_file, "Total Energy, E\\(CIS", 5, -1, false);
-        data.zpe           = extract_value_from_file(parent_file, "Zero-point correction", 3, -1);
-        data.tc_enthalpy   = extract_value_from_file(parent_file, "Thermal correction to Enthalpy", 5, -1);
-        data.tc_gibbs      = extract_value_from_file(parent_file, "Thermal correction to Gibbs Free Energy", 7, -1);
-        data.tc_energy     = extract_value_from_file(parent_file, "Thermal correction to Energy", 5, -1);
-        data.entropy_total = extract_value_from_file(parent_file, "Total\\s+S", 2, -1, false);
-
-        // Validate extracted thermal data
-        if (data.zpe == 0.0 && data.tc_enthalpy == 0.0 && data.tc_gibbs == 0.0)
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_warning("No thermal corrections found in: " + parent_file);
-            }
-        }
-
-        // Determine final low-level electronic energy
-        if (data.scf_td_low != 0.0)
-        {
-            data.final_scf_low = data.scf_td_low;
-        }
-        else
-        {
-            data.final_scf_low = data.scf_low;
-        }
-
-        // Extract temperature: use user-supplied value if explicitly set, otherwise read from file
-        if (use_input_temp_)
-        {
-            data.temperature = temperature_;
-        }
-        else
-        {
-            double temp = extract_value_from_file(parent_file, "Kelvin\\.\\s+Pressure", 2, -1, false);
-            if (temp > 0.0 && HighLevelEnergyUtils::validate_temperature(temp))
-            {
-                data.temperature = temp;
-            }
-            else
-            {
-                data.temperature = temperature_;
-                if (has_context_ && context_->error_collector && temp > 0.0)
-                {
-                    context_->error_collector->add_warning("Invalid temperature (" + std::to_string(temp) + ") found in " +
-                                                           parent_file + ", using default");
-                }
-            }
-        }
-
-        return true;
-    }
-    catch (const std::exception& e)
-    {
-        if (has_context_ && context_->error_collector)
-        {
-            context_->error_collector->add_error("Failed to extract thermal data from " + parent_file + ": " +
-                                                 e.what());
-        }
-        return false;
-    }
+    return parse_low_level_thermal_stream(parent_file, data);
 }
 
 bool HighLevelEnergyCalculator::extract_low_level_thermal_data_thermo(const std::string&   parent_file,
                                                                       HighLevelEnergyData& data)
 {
-    // Obtain effective pressure: use ProcessingContext when available, else default 1 atm.
-    double pressure = (has_context_) ? context_->base_pressure : 1.0;
+    const double pressure = has_context_ ? context_->base_pressure : 1.0;
 
     double      scf_au = 0.0, corrG_au = 0.0, corrH_au = 0.0, zpe_au = 0.0, lf_cm = 0.0;
-    int         nfreq    = 0;
+    int         nfreq = 0;
     std::string prog_name;
 
-    bool ok = ThermoInterface::extract_basic_properties(
+    const bool ok = ThermoInterface::extract_basic_properties(
         parent_file, temperature_, pressure,
         scf_au, corrG_au, corrH_au, zpe_au, lf_cm, nfreq, prog_name,
         low_vib_method_, ravib_);
 
     if (!ok || nfreq == 0)
     {
-        // No frequency data or unrecognised program — fall back to string-matching.
         if (has_context_ && context_->error_collector)
         {
             context_->error_collector->add_warning(
                 "Thermo-module recalculation failed for " + parent_file +
                 "; falling back to values read from file");
         }
-        return extract_low_level_thermal_data(parent_file, data);
+        return parse_low_level_thermal_stream(parent_file, data);
     }
 
-    // Map thermo-module outputs to HighLevelEnergyData fields.
-    // tc_gibbs, tc_enthalpy and zpe are now recalculated at temperature_.
-    data.scf_low       = scf_au;
-    data.zpe           = zpe_au;
-    data.tc_enthalpy   = corrH_au;
-    data.tc_gibbs      = corrG_au;
+    data.scf_low          = scf_au;
+    data.zpe              = zpe_au;
+    data.tc_enthalpy      = corrH_au;
+    data.tc_gibbs         = corrG_au;
     data.lowest_frequency = lf_cm;
 
-    // tc_energy = H_corr - RT  (H = U + RT for ideal gas, so U_corr = H_corr - RT)
-    // R in J/(mol·K), HARTREE_TO_KJ_MOL converts Hartree to kJ/mol
-    // Factor: R [J/(mol·K)] / (HARTREE_TO_KJ_MOL [kJ/mol/H] * 1000 [J/kJ]) = R/(H_to_J)
+    // U_corr = H_corr - RT (ideal gas relation)
     data.tc_energy = corrH_au - (R_CONSTANT / (HARTREE_TO_KJ_MOL * 1000.0)) * temperature_;
 
-    // Fields not handled by the thermo module — keep Gaussian string-matching for these.
-    data.scf_td_low    = extract_value_from_file(parent_file, "Total Energy, E\\(CIS", 5, -1, false);
-    data.entropy_total = extract_value_from_file(parent_file, "Total\\s+S",           2, -1, false);
+    // Low-level CIS/TD energy is only reported in high-au (E low a.u column);
+    // skip scanning parent_file in high-kj and extract-au modes.
+    if (is_au_format_ && !is_extract_au_format_ && prog_name == "Gaussian")
+    {
+        stream_file_lines(parent_file, context_, has_context_, nullptr, [&](std::string_view line) {
+            const std::string_view t = ltrim_sv(line);
+            if (starts_with_sv(t, "Total Energy, E(CIS"))
+            {
+                double val = 0.0;
+                if (extract_nth_double(t, 5, val))
+                {
+                    data.scf_td_low = val;
+                }
+            }
+        });
+    }
 
-    // Determine final low-level electronic energy.
     data.final_scf_low = (data.scf_td_low != 0.0) ? data.scf_td_low : data.scf_low;
-
-    // Temperature: user-supplied (use_input_temp_) or default; already set by extract_low_level_thermal_data
-    // when used as fallback above, so set it explicitly here for the happy path.
-    data.temperature = temperature_;
-
+    data.temperature   = temperature_;
     return true;
 }
 
-double HighLevelEnergyCalculator::calculate_phase_correction(double temp, double concentration_mol_m3)
+double HighLevelEnergyCalculator::calculate_phase_correction(double temp, double concentration_mol_m3) const noexcept
 {
-    // Delta_G_corr = RT*ln(C*RT/Po) * conversion_factor
-    double rt    = R_CONSTANT * temp;
-    double ratio = concentration_mol_m3 * rt / PO_CONSTANT;
+    const double rt    = R_CONSTANT * temp;
+    const double ratio = concentration_mol_m3 * rt / PO_CONSTANT;
     return rt * std::log(ratio) * PHASE_CORR_FACTOR / 1000.0;
 }
 
-double HighLevelEnergyCalculator::calculate_thermal_only(double tc_with_zpe, double zpe)
+double HighLevelEnergyCalculator::calculate_thermal_only(double tc_with_zpe, double zpe) const noexcept
 {
     return tc_with_zpe - zpe;
 }
 
-double HighLevelEnergyCalculator::calculate_ts_value(double entropy_total, double temp)
+double HighLevelEnergyCalculator::calculate_ts_value(double entropy_total, double temp) const noexcept
 {
-    // TS = H_corr - G_corr (difference between enthalpy and Gibbs corrections)
-    // This is calculated directly in the main function now
     return entropy_total * temp / 627509.6080305927;
 }
 
 double HighLevelEnergyCalculator::extract_lowest_frequency(const std::string& parent_file)
 {
-    try
-    {
-        std::string content     = read_file_content(parent_file);
-        auto        frequencies = HighLevelEnergyUtils::extract_frequencies(content);
-        return HighLevelEnergyUtils::find_lowest_frequency(frequencies);
-    }
-    catch (const std::exception& e)
-    {
-        return 0.0;
-    }
+    double min_freq = 0.0;
+    bool   has_freq = false;
+    stream_file_lines(parent_file, context_, has_context_, nullptr, [&](std::string_view line) {
+        const std::string_view t = ltrim_sv(line);
+        if (starts_with_sv(t, "Frequencies"))
+        {
+            scan_frequencies_line(t, min_freq, has_freq);
+        }
+    });
+    return has_freq ? min_freq : 0.0;
 }
 
 std::string HighLevelEnergyCalculator::determine_job_status(const std::string& filename)
 {
     try
     {
-        std::string tail_content = read_file_tail(filename, 10);
-
-        if (tail_content.find("Normal") != std::string::npos)
-        {
-            return "DONE";
-        }
-
-        // Check for error patterns
-        bool has_error    = false;
-        bool has_error_on = false;
-
-        std::istringstream iss(tail_content);
-        std::string        line;
-        while (std::getline(iss, line))
-        {
-            if (line.find("Error") != std::string::npos)
-            {
-                has_error = true;
-                if (line.find("Error on") != std::string::npos)
-                {
-                    has_error_on = true;
-                }
-            }
-        }
-
-        if (has_error && !has_error_on)
-        {
-            return "ERROR";
-        }
-
-        return "UNDONE";
+        const std::string tail_content = read_file_tail(filename, static_cast<int>(STATUS_TAIL_LINES));
+        return evaluate_status_from_tail_lines(tail_content);
     }
-    catch (const std::exception& e)
+    catch (const std::exception&)
     {
         return "UNKNOWN";
     }
 }
 
-std::string HighLevelEnergyCalculator::get_parent_file(const std::string& high_level_file)
+std::string HighLevelEnergyCalculator::get_parent_file(const std::string& high_level_file) const
 {
     return "../" + high_level_file;
 }
 
-bool HighLevelEnergyCalculator::file_exists(const std::string& filename)
+bool HighLevelEnergyCalculator::file_exists(const std::string& filename) const
 {
     return std::filesystem::exists(filename);
 }
 
 std::string HighLevelEnergyCalculator::read_file_content(const std::string& filename)
 {
-    // Use file cache for better performance
-    return g_file_cache.get_or_read(filename);
+    return safe_read_file(filename);
 }
 
 std::string HighLevelEnergyCalculator::read_file_tail(const std::string& filename, int lines)
 {
-    // Use cached content when possible
-    std::string content = g_file_cache.get_or_read(filename);
-    if (content.empty())
+    if (lines <= 0)
     {
-        throw std::runtime_error("Cannot read file: " + filename);
+        return "";
     }
-
-    // Efficiently extract last N lines
-    std::vector<std::string> all_lines;
-    all_lines.reserve(lines * 2);  // Pre-allocate for efficiency
-
-    std::istringstream stream(content);
-    std::string        line;
-    while (std::getline(stream, line))
-    {
-        all_lines.push_back(line);
-        // Keep only the last 'lines' entries for memory efficiency
-        if (all_lines.size() > static_cast<size_t>(lines * 2))
-        {
-            all_lines.erase(all_lines.begin(), all_lines.begin() + lines);
-        }
-    }
-
-    std::ostringstream result;
-    size_t             start_index = (all_lines.size() > static_cast<size_t>(lines)) ? all_lines.size() - lines : 0;
-
-    for (size_t i = start_index; i < all_lines.size(); ++i)
-    {
-        result << all_lines[i] << "\n";
-    }
-
-    return result.str();
+    return Utils::read_file_unified(filename, FileReadMode::TAIL, static_cast<size_t>(lines));
 }
+
+// =============================================================================
+// Table Headers & Dynamic Column Widths
+// =============================================================================
 
 void HighLevelEnergyCalculator::print_gibbs_header(std::ostream* output_file)
 {
@@ -1362,43 +1763,53 @@ std::string HighLevelEnergyCalculator::format_filename(const std::string& filena
     {
         return filename;
     }
-
-    // Truncate from the beginning, keeping the end
-    int start_pos = filename.length() - max_length;
-    return filename.substr(start_pos);
+    const int start_pos = static_cast<int>(filename.length()) - max_length;
+    return filename.substr(static_cast<size_t>(start_pos));
 }
 
-void HighLevelEnergyCalculator::print_summary_info(const std::string& last_parent_file, std::ostream* output_file)
+void HighLevelEnergyCalculator::print_summary_info(const std::string& last_parent_file,
+                                                   std::ostream*      output_file,
+                                                   double             cached_temp)
 {
     std::ostream& out = output_file ? *output_file : std::cout;
 
     try
     {
-        double last_temp;
+        double last_temp = temperature_;
         if (use_input_temp_)
         {
-            last_temp = temperature_;
-            out << "User-specified temperature: " << std::fixed << std::setprecision(3) << last_temp << " K" << std::endl;
+            out << "User-specified temperature: " << std::fixed << std::setprecision(3) << last_temp << " K"
+                << std::endl;
         }
         else
         {
-            last_temp = extract_value_from_file(last_parent_file, "Kelvin\\.\\s+Pressure", 2, -1, false);
-            if (last_temp == 0.0)
-                last_temp = temperature_;
-            out << "Temperature read from " << last_parent_file << ": " << std::fixed << std::setprecision(3) << last_temp
-                << " K. Make sure that temperature has been used in your input." << std::endl;
+            if (cached_temp > 0.0)
+            {
+                last_temp = cached_temp;
+            }
+            else
+            {
+                last_temp = extract_value_from_file(last_parent_file, "Kelvin\\.\\s+Pressure", 2, -1, false);
+                if (last_temp == 0.0)
+                {
+                    last_temp = temperature_;
+                }
+            }
+            out << "Temperature read from " << last_parent_file << ": " << std::fixed << std::setprecision(3)
+                << last_temp << " K. Make sure that temperature has been used in your input." << std::endl;
         }
 
-        double last_phase_corr = calculate_phase_correction(last_temp, concentration_mol_m3_);
+        const double last_phase_corr = calculate_phase_correction(last_temp, concentration_mol_m3_);
 
-        out << "The concentration for phase correction: " << concentration_m_
-            << " M or " << concentration_mol_m3_ << " mol/m3" << std::endl;
-        out << "Last Gibbs free correction for phase changing from 1 atm to " << concentration_m_ << " M: " << std::fixed << std::setprecision(6)
-            << last_phase_corr << " au" << std::endl;
-        if (use_input_temp_ || use_input_concentration_)
+        out << "The concentration for phase correction: " << concentration_m_ << " M or " << concentration_mol_m3_
+            << " mol/m3" << std::endl;
+        out << "Last Gibbs free correction for phase changing from 1 atm to " << concentration_m_ << " M: "
+            << std::fixed << std::setprecision(6) << last_phase_corr << " au" << std::endl;
+        if (use_input_temp_ || use_input_pressure_ || use_input_concentration_)
         {
             out << "Low-frequency vibrational treatment: " << low_vib_method_ << std::endl;
-            out << "Quasi-RRHO crossover frequency (ravib): " << std::fixed << std::setprecision(1) << ravib_ << " cm-1" << std::endl;
+            out << "Quasi-RRHO crossover frequency (ravib): " << std::fixed << std::setprecision(1) << ravib_
+                << " cm-1" << std::endl;
         }
     }
     catch (const std::exception& e)
@@ -1407,55 +1818,43 @@ void HighLevelEnergyCalculator::print_summary_info(const std::string& last_paren
     }
 }
 
-// Dynamic formatting implementations
 std::vector<int>
 HighLevelEnergyCalculator::calculate_gibbs_column_widths(const std::vector<HighLevelEnergyData>& results)
 {
-    // Calculate optimal column widths for Gibbs format output
     std::vector<int> widths(7);
 
-    // Initialize with header lengths + 3 spaces padding (Output: longest full name + 1, no truncation)
-    size_t longest_name = std::string("Output").size();
+    size_t longest_name = std::string_view("Output").size();
     for (const auto& data : results)
     {
         longest_name = std::max(longest_name, data.filename.size());
     }
     widths[0] = static_cast<int>(longest_name) + 1;
-    widths[1] = std::max(8, 15);   // "G kJ/mol"
-    widths[2] = std::max(6, 12);   // "G a.u"
-    widths[3] = std::max(4, 12);   // "G eV"
-    widths[4] = std::max(5, 10);   // "LowFQ"
-    widths[5] = std::max(6, 8);    // "Status"
-    widths[6] = std::max(6, 8);    // "PhCorr"
+    widths[1] = 15;  // "G kJ/mol"
+    widths[2] = 12;  // "G a.u"
+    widths[3] = 12;  // "G eV"
+    widths[4] = 10;  // "LowFQ"
+    widths[5] = 8;   // "Status"
+    widths[6] = 8;   // "PhCorr"
 
-    // Use faster formatting with pre-allocated buffer
     char buffer[64];
     for (const auto& data : results)
     {
-        int len;
-
-        // Check G kJ/mol length
-        len       = snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_kj_mol);
+        int len = std::snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_kj_mol);
         widths[1] = std::max(widths[1], len + 3);
 
-        // Check G a.u length
-        len       = snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_hartree_corrected);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_hartree_corrected);
         widths[2] = std::max(widths[2], len + 3);
 
-        // Check G eV length
-        len       = snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_ev);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_ev);
         widths[3] = std::max(widths[3], len + 3);
 
-        // Check LowFQ length
-        len       = snprintf(buffer, sizeof(buffer), "%.4f", data.lowest_frequency);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.4f", data.lowest_frequency);
         widths[4] = std::max(widths[4], len + 3);
 
-        // Check Status length
         widths[5] = std::max(widths[5], static_cast<int>(data.status.length()) + 3);
 
-        // Check PhCorr length
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
-        widths[6]              = std::max(widths[6], static_cast<int>(phase_corr.length()) + 3);
+        const int phase_len = data.phase_corr_applied ? 3 : 2;
+        widths[6]           = std::max(widths[6], phase_len + 3);
     }
 
     return widths;
@@ -1464,71 +1863,53 @@ HighLevelEnergyCalculator::calculate_gibbs_column_widths(const std::vector<HighL
 std::vector<int>
 HighLevelEnergyCalculator::calculate_components_column_widths(const std::vector<HighLevelEnergyData>& results)
 {
-    // Column order: filename, E high a.u, E low a.u, ZPE a.u, TC a.u, TS a.u, H a.u, G a.u, LowFQ, PhaseCorr
     std::vector<int> widths(10);
 
-    // Initialize with header lengths + 3 spaces padding (Output: longest full name + 1, no truncation)
-    size_t longest_name = std::string("Output").size();
+    size_t longest_name = std::string_view("Output").size();
     for (const auto& data : results)
     {
         longest_name = std::max(longest_name, data.filename.size());
     }
     widths[0] = static_cast<int>(longest_name) + 1;
-    widths[1] = std::max(10, 15);  // "E high a.u"
-    widths[2] = std::max(9, 15);   // "E low a.u"
-    widths[3] = std::max(7, 10);   // "ZPE a.u"
-    widths[4] = std::max(6, 10);   // "TC a.u"
-    widths[5] = std::max(6, 10);   // "TS a.u"
-    widths[6] = std::max(5, 15);   // "H a.u"
-    widths[7] = std::max(5, 15);   // "G a.u"
-    widths[8] = std::max(5, 10);   // "LowFQ"
-    widths[9] = std::max(9, 11);   // "PhaseCorr"
+    widths[1] = 15;  // "E high a.u"
+    widths[2] = 15;  // "E low a.u"
+    widths[3] = 10;  // "ZPE a.u"
+    widths[4] = 10;  // "TC a.u"
+    widths[5] = 10;  // "TS a.u"
+    widths[6] = 15;  // "H a.u"
+    widths[7] = 15;  // "G a.u"
+    widths[8] = 10;  // "LowFQ"
+    widths[9] = 11;  // "PhaseCorr"
 
+    char buffer[64];
     for (const auto& data : results)
     {
-        // Check E high a.u length
-        std::ostringstream ss1;
-        ss1 << std::fixed << std::setprecision(8) << data.final_scf_high;
-        widths[1] = std::max(widths[1], static_cast<int>(ss1.str().length()) + 3);
+        int len   = std::snprintf(buffer, sizeof(buffer), "%.8f", data.final_scf_high);
+        widths[1] = std::max(widths[1], len + 3);
 
-        // Check E low a.u length
-        std::ostringstream ss2;
-        ss2 << std::fixed << std::setprecision(8) << data.final_scf_low;
-        widths[2] = std::max(widths[2], static_cast<int>(ss2.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.8f", data.final_scf_low);
+        widths[2] = std::max(widths[2], len + 3);
 
-        // Check ZPE a.u length
-        std::ostringstream ss3;
-        ss3 << std::fixed << std::setprecision(6) << data.zpe;
-        widths[3] = std::max(widths[3], static_cast<int>(ss3.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.zpe);
+        widths[3] = std::max(widths[3], len + 3);
 
-        // Check TC a.u length
-        std::ostringstream ss4;
-        ss4 << std::fixed << std::setprecision(6) << data.tc_only;
-        widths[4] = std::max(widths[4], static_cast<int>(ss4.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.tc_only);
+        widths[4] = std::max(widths[4], len + 3);
 
-        // Check TS a.u length
-        std::ostringstream ss5;
-        ss5 << std::fixed << std::setprecision(6) << data.ts_value;
-        widths[5] = std::max(widths[5], static_cast<int>(ss5.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.ts_value);
+        widths[5] = std::max(widths[5], len + 3);
 
-        // Check H a.u length
-        std::ostringstream ss6;
-        ss6 << std::fixed << std::setprecision(6) << data.enthalpy_hartree;
-        widths[6] = std::max(widths[6], static_cast<int>(ss6.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.enthalpy_hartree);
+        widths[6] = std::max(widths[6], len + 3);
 
-        // Check G a.u length
-        std::ostringstream ss7;
-        ss7 << std::fixed << std::setprecision(6) << data.gibbs_hartree_corrected;
-        widths[7] = std::max(widths[7], static_cast<int>(ss7.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_hartree_corrected);
+        widths[7] = std::max(widths[7], len + 3);
 
-        // Check LowFQ length
-        std::ostringstream ss8;
-        ss8 << std::fixed << std::setprecision(4) << data.lowest_frequency;
-        widths[8] = std::max(widths[8], static_cast<int>(ss8.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.4f", data.lowest_frequency);
+        widths[8] = std::max(widths[8], len + 3);
 
-        // Check PhaseCorr length
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
-        widths[9]              = std::max(widths[9], static_cast<int>(phase_corr.length()) + 3);
+        const int phase_len = data.phase_corr_applied ? 3 : 2;
+        widths[9]           = std::max(widths[9], phase_len + 3);
     }
 
     return widths;
@@ -1540,15 +1921,13 @@ void HighLevelEnergyCalculator::print_gibbs_header_dynamic(const std::vector<int
     std::ostream& out = output_file ? *output_file : std::cout;
 
     out << std::setw(column_widths[0]) << std::left << "Output" << std::setw(column_widths[1]) << std::right
-        << "G kJ/mol"
-        << std::setw(column_widths[2]) << "G a.u" << std::setw(column_widths[3]) << "G eV"
+        << "G kJ/mol" << std::setw(column_widths[2]) << "G a.u" << std::setw(column_widths[3]) << "G eV"
         << std::setw(column_widths[4]) << "LowFQ" << std::setw(column_widths[5]) << "Status"
         << std::setw(column_widths[6]) << "PhCorr" << std::endl;
 
-    // Print separator line (Output uses +1 padding, others +3)
-    out << std::setw(column_widths[0]) << std::left << std::string(column_widths[0] - 1, '-') << std::setw(column_widths[1])
-        << std::right << std::string(column_widths[1] - 3, '-') << std::setw(column_widths[2])
-        << std::string(column_widths[2] - 3, '-') << std::setw(column_widths[3])
+    out << std::setw(column_widths[0]) << std::left << std::string(column_widths[0] - 1, '-')
+        << std::setw(column_widths[1]) << std::right << std::string(column_widths[1] - 3, '-')
+        << std::setw(column_widths[2]) << std::string(column_widths[2] - 3, '-') << std::setw(column_widths[3])
         << std::string(column_widths[3] - 3, '-') << std::setw(column_widths[4])
         << std::string(column_widths[4] - 3, '-') << std::setw(column_widths[5])
         << std::string(column_widths[5] - 3, '-') << std::setw(column_widths[6])
@@ -1561,16 +1940,14 @@ void HighLevelEnergyCalculator::print_components_header_dynamic(const std::vecto
     std::ostream& out = output_file ? *output_file : std::cout;
 
     out << std::setw(column_widths[0]) << std::left << "Output" << std::setw(column_widths[1]) << std::right
-        << "E high a.u"
-        << std::setw(column_widths[2]) << "E low a.u" << std::setw(column_widths[3]) << "ZPE a.u"
+        << "E high a.u" << std::setw(column_widths[2]) << "E low a.u" << std::setw(column_widths[3]) << "ZPE a.u"
         << std::setw(column_widths[4]) << "TC a.u" << std::setw(column_widths[5]) << "TS a.u"
         << std::setw(column_widths[6]) << "H a.u" << std::setw(column_widths[7]) << "G a.u"
         << std::setw(column_widths[8]) << "LowFQ" << std::setw(column_widths[9]) << "PhaseCorr" << std::endl;
 
-    // Print separator line (Output uses +1 padding, others +3)
     out << std::setw(column_widths[0]) << std::left << std::string(column_widths[0] - 1, '-')
-        << std::setw(column_widths[1]) << std::right << std::string(column_widths[1] - 3, '-') << std::setw(column_widths[2])
-        << std::string(column_widths[2] - 3, '-') << std::setw(column_widths[3])
+        << std::setw(column_widths[1]) << std::right << std::string(column_widths[1] - 3, '-')
+        << std::setw(column_widths[2]) << std::string(column_widths[2] - 3, '-') << std::setw(column_widths[3])
         << std::string(column_widths[3] - 3, '-') << std::setw(column_widths[4])
         << std::string(column_widths[4] - 3, '-') << std::setw(column_widths[5])
         << std::string(column_widths[5] - 3, '-') << std::setw(column_widths[6])
@@ -1583,65 +1960,49 @@ void HighLevelEnergyCalculator::print_components_header_dynamic(const std::vecto
 std::vector<int>
 HighLevelEnergyCalculator::calculate_extract_au_column_widths(const std::vector<HighLevelEnergyData>& results)
 {
-    // Column order: filename, E a.u, ZPE a.u, TC a.u, TS a.u, H a.u, G a.u, LowFQ, PhaseCorr
     std::vector<int> widths(9);
 
-    // Initialize with header lengths + 3 spaces padding (Output: longest full name + 1, no truncation)
-    size_t longest_name = std::string("Output").size();
+    size_t longest_name = std::string_view("Output").size();
     for (const auto& data : results)
     {
         longest_name = std::max(longest_name, data.filename.size());
     }
     widths[0] = static_cast<int>(longest_name) + 1;
-    widths[1] = std::max(5, 15);   // "E a.u"
-    widths[2] = std::max(7, 10);   // "ZPE a.u"
-    widths[3] = std::max(6, 10);   // "TC a.u"
-    widths[4] = std::max(6, 10);   // "TS a.u"
-    widths[5] = std::max(5, 15);   // "H a.u"
-    widths[6] = std::max(5, 15);   // "G a.u"
-    widths[7] = std::max(5, 10);   // "LowFQ"
-    widths[8] = std::max(9, 11);   // "PhaseCorr"
+    widths[1] = 15;  // "E a.u"
+    widths[2] = 10;  // "ZPE a.u"
+    widths[3] = 10;  // "TC a.u"
+    widths[4] = 10;  // "TS a.u"
+    widths[5] = 15;  // "H a.u"
+    widths[6] = 15;  // "G a.u"
+    widths[7] = 10;  // "LowFQ"
+    widths[8] = 11;  // "PhaseCorr"
 
+    char buffer[64];
     for (const auto& data : results)
     {
-        // Check E a.u length
-        std::ostringstream ss1;
-        ss1 << std::fixed << std::setprecision(8) << data.final_scf_high;
-        widths[1] = std::max(widths[1], static_cast<int>(ss1.str().length()) + 3);
+        int len   = std::snprintf(buffer, sizeof(buffer), "%.8f", data.final_scf_high);
+        widths[1] = std::max(widths[1], len + 3);
 
-        // Check ZPE a.u length
-        std::ostringstream ss3;
-        ss3 << std::fixed << std::setprecision(6) << data.zpe;
-        widths[2] = std::max(widths[2], static_cast<int>(ss3.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.zpe);
+        widths[2] = std::max(widths[2], len + 3);
 
-        // Check TC a.u length
-        std::ostringstream ss4;
-        ss4 << std::fixed << std::setprecision(6) << data.tc_only;
-        widths[3] = std::max(widths[3], static_cast<int>(ss4.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.tc_only);
+        widths[3] = std::max(widths[3], len + 3);
 
-        // Check TS a.u length
-        std::ostringstream ss5;
-        ss5 << std::fixed << std::setprecision(6) << data.ts_value;
-        widths[4] = std::max(widths[4], static_cast<int>(ss5.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.ts_value);
+        widths[4] = std::max(widths[4], len + 3);
 
-        // Check H a.u length
-        std::ostringstream ss6;
-        ss6 << std::fixed << std::setprecision(6) << data.enthalpy_hartree;
-        widths[5] = std::max(widths[5], static_cast<int>(ss6.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.enthalpy_hartree);
+        widths[5] = std::max(widths[5], len + 3);
 
-        // Check G a.u length
-        std::ostringstream ss7;
-        ss7 << std::fixed << std::setprecision(6) << data.gibbs_hartree_corrected;
-        widths[6] = std::max(widths[6], static_cast<int>(ss7.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.6f", data.gibbs_hartree_corrected);
+        widths[6] = std::max(widths[6], len + 3);
 
-        // Check LowFQ length
-        std::ostringstream ss8;
-        ss8 << std::fixed << std::setprecision(4) << data.lowest_frequency;
-        widths[7] = std::max(widths[7], static_cast<int>(ss8.str().length()) + 3);
+        len       = std::snprintf(buffer, sizeof(buffer), "%.4f", data.lowest_frequency);
+        widths[7] = std::max(widths[7], len + 3);
 
-        // Check PhaseCorr length
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
-        widths[8]              = std::max(widths[8], static_cast<int>(phase_corr.length()) + 3);
+        const int phase_len = data.phase_corr_applied ? 3 : 2;
+        widths[8]           = std::max(widths[8], phase_len + 3);
     }
 
     return widths;
@@ -1652,17 +2013,15 @@ void HighLevelEnergyCalculator::print_extract_au_header_dynamic(const std::vecto
 {
     std::ostream& out = output_file ? *output_file : std::cout;
 
-    out << std::setw(column_widths[0]) << std::left << "Output" << std::setw(column_widths[1]) << std::right
-        << "E a.u"
+    out << std::setw(column_widths[0]) << std::left << "Output" << std::setw(column_widths[1]) << std::right << "E a.u"
         << std::setw(column_widths[2]) << "ZPE a.u" << std::setw(column_widths[3]) << "TC a.u"
         << std::setw(column_widths[4]) << "TS a.u" << std::setw(column_widths[5]) << "H a.u"
         << std::setw(column_widths[6]) << "G a.u" << std::setw(column_widths[7]) << "LowFQ"
         << std::setw(column_widths[8]) << "PhaseCorr" << std::endl;
 
-    // Print separator line (Output uses +1 padding, others +3)
     out << std::setw(column_widths[0]) << std::left << std::string(column_widths[0] - 1, '-')
-        << std::setw(column_widths[1]) << std::right << std::string(column_widths[1] - 3, '-') << std::setw(column_widths[2])
-        << std::string(column_widths[2] - 3, '-') << std::setw(column_widths[3])
+        << std::setw(column_widths[1]) << std::right << std::string(column_widths[1] - 3, '-')
+        << std::setw(column_widths[2]) << std::string(column_widths[2] - 3, '-') << std::setw(column_widths[3])
         << std::string(column_widths[3] - 3, '-') << std::setw(column_widths[4])
         << std::string(column_widths[4] - 3, '-') << std::setw(column_widths[5])
         << std::string(column_widths[5] - 3, '-') << std::setw(column_widths[6])
@@ -1675,32 +2034,28 @@ void HighLevelEnergyCalculator::print_extract_au_format_dynamic(const std::vecto
                                                                 bool                                    quiet,
                                                                 std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(results[0].filename, output_file);
+        print_summary_info(results[0].filename, output_file, results[0].temperature);
     }
 
-    auto column_widths = calculate_extract_au_column_widths(results);
+    const auto column_widths = calculate_extract_au_column_widths(results);
     print_extract_au_header_dynamic(column_widths, output_file);
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << std::setw(column_widths[0]) << std::left << data.filename << std::setw(column_widths[1]) << std::right
-            << std::fixed
-            << std::setprecision(6) << data.final_scf_high << std::setw(column_widths[2]) << std::fixed
+            << std::fixed << std::setprecision(6) << data.final_scf_high << std::setw(column_widths[2]) << std::fixed
             << std::setprecision(6) << data.zpe << std::setw(column_widths[3]) << std::fixed << std::setprecision(6)
             << data.tc_only << std::setw(column_widths[4]) << std::fixed << std::setprecision(6) << data.ts_value
             << std::setw(column_widths[5]) << std::fixed << std::setprecision(6) << data.enthalpy_hartree
@@ -1714,32 +2069,28 @@ void HighLevelEnergyCalculator::print_gibbs_format_dynamic(const std::vector<Hig
                                                            bool                                    quiet,
                                                            std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(get_parent_file(results[0].filename), output_file);
+        print_summary_info(get_parent_file(results[0].filename), output_file, results[0].temperature);
     }
 
-    auto column_widths = calculate_gibbs_column_widths(results);
+    const auto column_widths = calculate_gibbs_column_widths(results);
     print_gibbs_header_dynamic(column_widths, output_file);
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << std::setw(column_widths[0]) << std::left << data.filename << std::setw(column_widths[1]) << std::right
-            << std::fixed
-            << std::setprecision(6) << data.gibbs_kj_mol << std::setw(column_widths[2]) << std::fixed
+            << std::fixed << std::setprecision(6) << data.gibbs_kj_mol << std::setw(column_widths[2]) << std::fixed
             << std::setprecision(6) << data.gibbs_hartree_corrected << std::setw(column_widths[3]) << std::fixed
             << std::setprecision(6) << data.gibbs_ev << std::setw(column_widths[4]) << std::fixed
             << std::setprecision(4) << data.lowest_frequency << std::setw(column_widths[5]) << data.status
@@ -1751,32 +2102,28 @@ void HighLevelEnergyCalculator::print_components_format_dynamic(const std::vecto
                                                                 bool                                    quiet,
                                                                 std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(get_parent_file(results[0].filename), output_file);
+        print_summary_info(get_parent_file(results[0].filename), output_file, results[0].temperature);
     }
 
-    auto column_widths = calculate_components_column_widths(results);
+    const auto column_widths = calculate_components_column_widths(results);
     print_components_header_dynamic(column_widths, output_file);
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << std::setw(column_widths[0]) << std::left << data.filename << std::setw(column_widths[1]) << std::right
-            << std::fixed
-            << std::setprecision(6) << data.final_scf_high << std::setw(column_widths[2]) << std::fixed
+            << std::fixed << std::setprecision(6) << data.final_scf_high << std::setw(column_widths[2]) << std::fixed
             << std::setprecision(6) << data.final_scf_low << std::setw(column_widths[3]) << std::fixed
             << std::setprecision(6) << data.zpe << std::setw(column_widths[4]) << std::fixed << std::setprecision(6)
             << data.tc_only << std::setw(column_widths[5]) << std::fixed << std::setprecision(6) << data.ts_value
@@ -1787,39 +2134,34 @@ void HighLevelEnergyCalculator::print_components_format_dynamic(const std::vecto
     }
 }
 
-// Static formatting functions (for backwards compatibility and consistent alignment)
 void HighLevelEnergyCalculator::print_gibbs_format_static(const std::vector<HighLevelEnergyData>& results,
                                                           bool                                    quiet,
                                                           std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(get_parent_file(results[0].filename), output_file);
+        print_summary_info(get_parent_file(results[0].filename), output_file, results[0].temperature);
     }
 
     print_gibbs_header(output_file);
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << std::setw(52) << std::left << data.filename << std::setw(18) << std::right << std::fixed
-            << std::setprecision(6)
-            << data.gibbs_kj_mol << std::setw(15) << std::fixed << std::setprecision(6) << data.gibbs_hartree_corrected
-            << std::setw(15) << std::fixed << std::setprecision(6) << data.gibbs_ev << std::setw(12) << std::fixed
-            << std::setprecision(4) << data.lowest_frequency << std::setw(8) << data.status << std::setw(8)
-            << phase_corr << std::endl;
+            << std::setprecision(6) << data.gibbs_kj_mol << std::setw(15) << std::fixed << std::setprecision(6)
+            << data.gibbs_hartree_corrected << std::setw(15) << std::fixed << std::setprecision(6) << data.gibbs_ev
+            << std::setw(12) << std::fixed << std::setprecision(4) << data.lowest_frequency << std::setw(8)
+            << data.status << std::setw(8) << phase_corr << std::endl;
     }
 }
 
@@ -1827,138 +2169,71 @@ void HighLevelEnergyCalculator::print_components_format_static(const std::vector
                                                                bool                                    quiet,
                                                                std::ostream*                           output_file)
 {
-    // In quiet mode, only write to file if output_file is provided
     if (quiet && !output_file)
     {
         return;
     }
 
     std::ostream& out = output_file ? *output_file : std::cout;
-
-    // Header box
     print_header_box(out);
 
     if (!quiet && !results.empty())
     {
-        print_summary_info(get_parent_file(results[0].filename), output_file);
+        print_summary_info(get_parent_file(results[0].filename), output_file, results[0].temperature);
     }
 
     print_components_header(output_file);
 
     for (const auto& data : results)
     {
-        std::string phase_corr = data.phase_corr_applied ? "YES" : "NO";
+        const char* phase_corr = data.phase_corr_applied ? "YES" : "NO";
 
         out << std::setw(53) << std::left << data.filename << std::setw(15) << std::right << std::fixed
-            << std::setprecision(6)
-            << data.final_scf_high << std::setw(15) << std::fixed << std::setprecision(6) << data.final_scf_low
-            << std::setw(10) << std::fixed << std::setprecision(6) << data.zpe << std::setw(10) << std::fixed
-            << std::setprecision(6) << data.tc_only << std::setw(10) << std::fixed << std::setprecision(6)
-            << data.ts_value << std::setw(15) << std::fixed << std::setprecision(6) << data.enthalpy_hartree
-            << std::setw(15) << std::fixed << std::setprecision(6) << data.gibbs_hartree_corrected << std::setw(11)
-            << std::fixed << std::setprecision(4) << data.lowest_frequency << std::setw(10) << phase_corr << std::endl;
+            << std::setprecision(6) << data.final_scf_high << std::setw(15) << std::fixed << std::setprecision(6)
+            << data.final_scf_low << std::setw(10) << std::fixed << std::setprecision(6) << data.zpe << std::setw(10)
+            << std::fixed << std::setprecision(6) << data.tc_only << std::setw(10) << std::fixed
+            << std::setprecision(6) << data.ts_value << std::setw(15) << std::fixed << std::setprecision(6)
+            << data.enthalpy_hartree << std::setw(15) << std::fixed << std::setprecision(6)
+            << data.gibbs_hartree_corrected << std::setw(11) << std::fixed << std::setprecision(4)
+            << data.lowest_frequency << std::setw(10) << phase_corr << std::endl;
     }
 }
-// Enhanced worker function for parallel processing
-void HighLevelEnergyCalculator::process_files_worker(const std::vector<std::string>&   files,
-                                                     size_t                            start_index,
-                                                     size_t                            end_index,
-                                                     std::vector<HighLevelEnergyData>& results,
-                                                     std::mutex&                       results_mutex,
-                                                     std::atomic<size_t>&              progress_counter)
-{
-    for (size_t i = start_index; i < end_index; ++i)
-    {
-        try
-        {
-            // Memory check before processing
-            if (has_context_ && context_->memory_monitor)
-            {
-                if (!context_->memory_monitor->can_allocate(50 * 1024 * 1024))
-                {  // 50MB safety margin
-                    if (context_->error_collector)
-                    {
-                        context_->error_collector->add_warning("Memory limit reached, skipping " + files[i]);
-                    }
-                    continue;
-                }
-            }
 
-            // Process the file (extract-au: single-file engine; else two-file high-level engine)
-            auto data = is_extract_au_format_ ? calculate_single_file_energy(files[i])
-                                              : calculate_high_level_energy(files[i]);
-
-            // Thread-safe result storage
-            {
-                std::lock_guard<std::mutex> lock(results_mutex);
-                if (i < results.size())
-                {
-                    results[i] = data;
-                }
-            }
-        }
-        catch (const std::exception& e)
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_error("Worker failed to process " + files[i] + ": " + e.what());
-            }
-
-            // Store empty result to maintain indexing
-            {
-                std::lock_guard<std::mutex> lock(results_mutex);
-                if (i < results.size())
-                {
-                    results[i]        = HighLevelEnergyData(files[i]);
-                    results[i].status = "ERROR";
-                }
-            }
-        }
-
-        // Update progress
-        progress_counter.fetch_add(1);
-    }
-}
+// =============================================================================
+// Parallel Processing & Resource Helpers
+// =============================================================================
 
 unsigned int HighLevelEnergyCalculator::calculate_optimal_threads(size_t file_count, size_t available_memory)
 {
-    // Basic thread calculation
     unsigned int max_threads = std::thread::hardware_concurrency();
     if (max_threads == 0)
-        max_threads = 4;  // Fallback
+    {
+        max_threads = 4;
+    }
 
-    // Memory-based limitation (assume ~50MB per thread)
-    unsigned int memory_limited_threads = static_cast<unsigned int>(available_memory / 50);
-
-    // File-based limitation
-    unsigned int file_limited_threads =
+    const unsigned int memory_limited_threads = static_cast<unsigned int>(std::max<size_t>(1, available_memory / 8));
+    const unsigned int file_limited_threads =
         static_cast<unsigned int>(std::min(file_count, static_cast<size_t>(max_threads)));
 
-    // Take the minimum of all constraints
-    unsigned int optimal = std::min({max_threads, memory_limited_threads, file_limited_threads});
-
-    // Ensure at least 1 thread
+    const unsigned int optimal = std::min({max_threads, memory_limited_threads, file_limited_threads});
     return std::max(1u, optimal);
 }
 
 std::vector<std::string> HighLevelEnergyCalculator::validate_and_prepare_files(const std::vector<std::string>& files)
 {
     std::vector<std::string> validated_files;
+    validated_files.reserve(files.size());
 
-    // Get max file size from context or use the compiled default (500MB).
-    // CLI (--max-file-size) and config file values flow in via context_->max_file_size_mb.
-    size_t max_file_size_bytes = DEFAULT_MAX_FILE_SIZE_MB * 1024 * 1024;
-    if (has_context_)
-    {
-        max_file_size_bytes = context_->max_file_size_mb * 1024 * 1024;
-    }
+    const size_t max_file_size_bytes =
+        (has_context_ ? context_->max_file_size_mb : DEFAULT_MAX_FILE_SIZE_MB) * 1024ULL * 1024ULL;
 
     for (const auto& file : files)
     {
         try
         {
-            // Check file existence and accessibility
-            if (!file_exists(file))
+            std::error_code ec;
+            const auto      sz = std::filesystem::file_size(file, ec);
+            if (ec)
             {
                 if (has_context_ && context_->error_collector)
                 {
@@ -1967,21 +2242,15 @@ std::vector<std::string> HighLevelEnergyCalculator::validate_and_prepare_files(c
                 continue;
             }
 
-            // Check file size using CommandContext limit
-            std::filesystem::path file_path(file);
-            if (std::filesystem::exists(file_path))
+            if (sz > max_file_size_bytes)
             {
-                auto file_size = std::filesystem::file_size(file_path);
-                if (file_size > max_file_size_bytes)
+                if (has_context_ && context_->error_collector)
                 {
-                    if (has_context_ && context_->error_collector)
-                    {
-                        context_->error_collector->add_warning(
-                            "File too large (" + std::to_string(file_size / (1024 * 1024)) + "MB > " +
-                            std::to_string(max_file_size_bytes / (1024 * 1024)) + "MB), skipping: " + file);
-                    }
-                    continue;
+                    context_->error_collector->add_warning(
+                        "File too large (" + std::to_string(sz / (1024 * 1024)) + "MB > " +
+                        std::to_string(max_file_size_bytes / (1024 * 1024)) + "MB), skipping: " + file);
                 }
+                continue;
             }
 
             validated_files.push_back(file);
@@ -2003,38 +2272,29 @@ bool HighLevelEnergyCalculator::monitor_progress(size_t                         
                                                  std::chrono::steady_clock::time_point start_time,
                                                  bool                                  quiet)
 {
-    auto current_time = std::chrono::steady_clock::now();
-    auto elapsed      = std::chrono::duration_cast<std::chrono::seconds>(current_time - start_time);
+    const size_t completed = progress_counter.load(std::memory_order_relaxed);
 
-    size_t completed  = progress_counter.load();
-    double percentage = (static_cast<double>(completed) / total_files) * 100.0;
-
-    // Estimate time remaining
-    double files_per_second = completed > 0 ? static_cast<double>(completed) / elapsed.count() : 0.0;
-    auto   estimated_remaining =
-        files_per_second > 0 ? std::chrono::seconds(static_cast<long>((total_files - completed) / files_per_second))
-                               : std::chrono::seconds(0);
-    std::cout << "Estimated time remaining: " << estimated_remaining.count() << " seconds\n";
-
-    // Print progress only if not in quiet mode
-    if (!quiet)
+    if (!quiet && total_files > 0)
     {
-        std::cout << "Processed " << completed << "/" << total_files << " files (" << std::fixed << std::setprecision(1)
-                  << percentage << "%)" << std::endl;
+        const auto   current_time = std::chrono::steady_clock::now();
+        const double elapsed_s    = std::chrono::duration<double>(current_time - start_time).count();
+        const double percentage   = (static_cast<double>(completed) / static_cast<double>(total_files)) * 100.0;
+        const double rate         = (completed > 0 && elapsed_s > 0.0) ? static_cast<double>(completed) / elapsed_s : 0.0;
+        const long   eta_s        = (rate > 0.0) ? static_cast<long>((total_files - completed) / rate) : 0L;
+
+        std::lock_guard<std::mutex> lock(console_mutex_);
+        std::cout << "Processed " << completed << "/" << total_files << " files (" << std::fixed
+                  << std::setprecision(1) << percentage << "%), ETA: " << eta_s << " s\n";
     }
 
-    // Memory monitoring
     if (has_context_ && context_->memory_monitor)
     {
-        auto current_usage = context_->memory_monitor->get_current_usage();
-        auto max_usage     = context_->memory_monitor->get_max_usage();
-        if (current_usage > max_usage * 0.9)
-        {  // 90% memory usage warning
-            if (context_->error_collector)
-            {
-                context_->error_collector->add_warning(
-                    "High memory usage detected: " + std::to_string(current_usage / (1024 * 1024)) + "MB");
-            }
+        const auto current_usage = context_->memory_monitor->get_current_usage();
+        const auto max_usage     = context_->memory_monitor->get_max_usage();
+        if (current_usage > max_usage * 9 / 10 && context_->error_collector)
+        {
+            context_->error_collector->add_warning(
+                "High memory usage detected: " + std::to_string(current_usage / (1024 * 1024)) + "MB");
         }
     }
 
@@ -2047,9 +2307,9 @@ std::string HighLevelEnergyCalculator::safe_read_file(const std::string& filenam
 
     try
     {
-        // Check file size first
-        std::filesystem::path file_path(filename);
-        if (!std::filesystem::exists(file_path))
+        std::error_code ec;
+        auto            file_size = std::filesystem::file_size(filename, ec);
+        if (ec)
         {
             if (has_context_ && context_->error_collector)
             {
@@ -2058,16 +2318,8 @@ std::string HighLevelEnergyCalculator::safe_read_file(const std::string& filenam
             return content;
         }
 
-        auto file_size = std::filesystem::file_size(file_path);
-
-        // Use max_file_size_mb from context if available, otherwise use parameter
-        size_t effective_max_size_mb = max_size_mb;
-        if (has_context_)
-        {
-            effective_max_size_mb = context_->max_file_size_mb;
-        }
-        size_t max_size_bytes = effective_max_size_mb * 1024 * 1024;
-
+        const size_t effective_max_size_mb = has_context_ ? context_->max_file_size_mb : max_size_mb;
+        const size_t max_size_bytes        = effective_max_size_mb * 1024ULL * 1024ULL;
         if (file_size > max_size_bytes)
         {
             if (has_context_ && context_->error_collector)
@@ -2079,24 +2331,20 @@ std::string HighLevelEnergyCalculator::safe_read_file(const std::string& filenam
             file_size = max_size_bytes;
         }
 
-        // Memory allocation check
-        if (has_context_ && context_->memory_monitor)
+        if (has_context_ && context_->memory_monitor && !context_->memory_monitor->can_allocate(file_size))
         {
-            if (!context_->memory_monitor->can_allocate(file_size))
+            if (context_->error_collector)
             {
-                if (context_->error_collector)
-                {
-                    context_->error_collector->add_error("Insufficient memory to read file: " + filename);
-                }
-                return content;
+                context_->error_collector->add_error("Insufficient memory to read file: " + filename);
             }
+            return content;
         }
 
-        // File handle management
+        std::unique_ptr<FileHandleManager::FileGuard> file_guard;
         if (has_context_ && context_->file_manager)
         {
-            auto file_guard = context_->file_manager->acquire();
-            if (!file_guard.is_acquired())
+            file_guard = std::make_unique<FileHandleManager::FileGuard>(context_->file_manager->acquire());
+            if (!file_guard->is_acquired())
             {
                 if (context_->error_collector)
                 {
@@ -2104,25 +2352,14 @@ std::string HighLevelEnergyCalculator::safe_read_file(const std::string& filenam
                 }
                 return content;
             }
-
-            std::ifstream file(filename, std::ios::binary);
-            if (file.is_open())
-            {
-                content.resize(file_size);
-                file.read(&content[0], file_size);
-                content.resize(file.gcount());  // Adjust to actual read size
-            }
         }
-        else
+
+        std::ifstream file(filename, std::ios::binary);
+        if (file.is_open())
         {
-            // Fallback without file handle management
-            std::ifstream file(filename, std::ios::binary);
-            if (file.is_open())
-            {
-                content.resize(file_size);
-                file.read(&content[0], file_size);
-                content.resize(file.gcount());
-            }
+            content.resize(static_cast<size_t>(file_size));
+            file.read(content.data(), static_cast<std::streamsize>(file_size));
+            content.resize(static_cast<size_t>(file.gcount()));
         }
     }
     catch (const std::exception& e)
@@ -2139,80 +2376,35 @@ std::string HighLevelEnergyCalculator::safe_read_file(const std::string& filenam
 
 double HighLevelEnergyCalculator::safe_parse_energy(const std::string& value_str, const std::string& context_info)
 {
-    try
+    double val = 0.0;
+    if (!parse_double_sv(value_str, val))
     {
-        if (value_str.empty())
+        if (!value_str.empty() && has_context_ && context_->error_collector)
         {
-            return 0.0;
-        }
-
-        double value = std::stod(value_str);
-
-        // Validate range (reasonable energy values)
-        if (std::isnan(value) || std::isinf(value))
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_warning("Invalid energy value (NaN/Inf) in " + context_info);
-            }
-            return 0.0;
-        }
-
-        // Check reasonable energy range (in Hartree)
-        if (std::abs(value) > 10000.0)
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_warning("Unusually large energy value (" + std::to_string(value) +
-                                                       ") in " + context_info);
-            }
-        }
-
-        return value;
-    }
-    catch (const std::exception& e)
-    {
-        if (has_context_ && context_->error_collector)
-        {
-            context_->error_collector->add_error("Failed to parse energy '" + value_str + "' in " + context_info +
-                                                 ": " + e.what());
+            context_->error_collector->add_error("Failed to parse energy '" + value_str + "' in " + context_info);
         }
         return 0.0;
     }
+
+    if (std::abs(val) > 10000.0 && has_context_ && context_->error_collector)
+    {
+        context_->error_collector->add_warning("Unusually large energy value (" + std::to_string(val) + ") in " +
+                                               context_info);
+    }
+    return val;
 }
 
 bool HighLevelEnergyCalculator::validate_processing_context()
 {
-    if (!context_)
+    if (!context_ || !context_->memory_monitor || !context_->file_manager || !context_->error_collector)
     {
         return false;
     }
 
     try
     {
-        // Check memory monitor
-        if (!context_->memory_monitor)
-        {
-            return false;
-        }
-
-        // Check file manager
-        if (!context_->file_manager)
-        {
-            return false;
-        }
-
-        // Check error collector
-        if (!context_->error_collector)
-        {
-            return false;
-        }
-
-        // Test basic functionality
-        auto test_guard   = context_->file_manager->acquire();
-        bool can_allocate = context_->memory_monitor->can_allocate(1024);  // 1KB test
-
-        return can_allocate;  // If we can allocate, context is likely valid
+        auto test_guard = context_->file_manager->acquire();
+        return test_guard.is_acquired() && context_->memory_monitor->can_allocate(1024);
     }
     catch (const std::exception&)
     {
@@ -2220,122 +2412,282 @@ bool HighLevelEnergyCalculator::validate_processing_context()
     }
 }
 
-// Comparison function for sorting based on visual column numbers
-bool HighLevelEnergyCalculator::compare_results(const HighLevelEnergyData& a, const HighLevelEnergyData& b, int column)
+bool HighLevelEnergyCalculator::compare_results(const HighLevelEnergyData& a,
+                                                const HighLevelEnergyData& b,
+                                                int                        column) const
 {
     if (is_extract_au_format_)
     {
-        // Extract-AU format (9 cols, no Status):
-        // 1=Name, 2=E a.u, 3=ZPE a.u, 4=TC a.u, 5=TS a.u, 6=H a.u, 7=G a.u, 8=LowFQ, 9=PhaseCorr
         switch (column)
         {
-            case 1:  // Output
+            case 1:
                 return a.filename < b.filename;
-            case 2:  // E a.u
+            case 2:
                 return a.final_scf_high < b.final_scf_high;
-            case 3:  // ZPE a.u
+            case 3:
                 return a.zpe < b.zpe;
-            case 4:  // TC a.u
+            case 4:
                 return a.tc_only < b.tc_only;
-            case 5:  // TS a.u
+            case 5:
                 return a.ts_value < b.ts_value;
-            case 6:  // H a.u
+            case 6:
                 return a.enthalpy_hartree < b.enthalpy_hartree;
-            case 7:  // G a.u
+            case 7:
                 return a.gibbs_hartree_corrected < b.gibbs_hartree_corrected;
-            case 8:  // LowFQ
+            case 8:
                 return a.lowest_frequency < b.lowest_frequency;
-            case 9:  // PhaseCorr (YES comes before NO)
+            case 9:
                 return a.phase_corr_applied > b.phase_corr_applied;
-            default:  // Default to E a.u
+            default:
                 return a.final_scf_high < b.final_scf_high;
         }
     }
+
     if (is_au_format_)
     {
-        // High-AU format: Output, E high a.u, E low a.u, ZPE a.u, TC a.u, TS a.u, H a.u, G a.u, LowFQ, PhaseCorr
         switch (column)
         {
-            case 1:  // Output
+            case 1:
                 return a.filename < b.filename;
-            case 2:  // E high a.u
+            case 2:
                 return a.final_scf_high < b.final_scf_high;
-            case 3:  // E low a.u
+            case 3:
                 return a.final_scf_low < b.final_scf_low;
-            case 4:  // ZPE a.u
+            case 4:
                 return a.zpe < b.zpe;
-            case 5:  // TC a.u
+            case 5:
                 return a.tc_only < b.tc_only;
-            case 6:  // TS a.u
+            case 6:
                 return a.ts_value < b.ts_value;
-            case 7:  // H a.u
+            case 7:
                 return a.enthalpy_hartree < b.enthalpy_hartree;
-            case 8:  // G a.u
+            case 8:
                 return a.gibbs_hartree_corrected < b.gibbs_hartree_corrected;
-            case 9:  // LowFQ
+            case 9:
                 return a.lowest_frequency < b.lowest_frequency;
-            case 10:  // PhaseCorr (YES comes before NO)
+            case 10:
                 return a.phase_corr_applied > b.phase_corr_applied;
-            default:  // Default to G a.u
+            default:
                 return a.gibbs_hartree_corrected < b.gibbs_hartree_corrected;
         }
     }
-    else
+
+    switch (column)
     {
-        // High-KJ format: Output, G kJ/mol, G a.u, G eV, LowFQ, Status, PhCorr
-        switch (column)
-        {
-            case 1:  // Output
-                return a.filename < b.filename;
-            case 2:  // G kJ/mol
-                return a.gibbs_kj_mol < b.gibbs_kj_mol;
-            case 3:  // G a.u
-                return a.gibbs_hartree_corrected < b.gibbs_hartree_corrected;
-            case 4:  // G eV
-                return a.gibbs_ev < b.gibbs_ev;
-            case 5:  // LowFQ
-                return a.lowest_frequency < b.lowest_frequency;
-            case 6:  // Status (alphabetical)
-                return a.status < b.status;
-            case 7:  // PhCorr (YES comes before NO)
-                return a.phase_corr_applied > b.phase_corr_applied;
-            default:  // Default to G kJ/mol
-                return a.gibbs_kj_mol < b.gibbs_kj_mol;
-        }
+        case 1:
+            return a.filename < b.filename;
+        case 2:
+            return a.gibbs_kj_mol < b.gibbs_kj_mol;
+        case 3:
+            return a.gibbs_hartree_corrected < b.gibbs_hartree_corrected;
+        case 4:
+            return a.gibbs_ev < b.gibbs_ev;
+        case 5:
+            return a.lowest_frequency < b.lowest_frequency;
+        case 6:
+            return a.status < b.status;
+        case 7:
+            return a.phase_corr_applied > b.phase_corr_applied;
+        default:
+            return a.gibbs_kj_mol < b.gibbs_kj_mol;
     }
 }
 
-// Utility namespace implementations
+std::vector<HighLevelEnergyData>
+HighLevelEnergyCalculator::process_files_with_thread_pool(const std::vector<std::string>& files,
+                                                          unsigned int                    thread_count,
+                                                          size_t                          memory_limit_mb,
+                                                          bool                            quiet)
+{
+    std::vector<HighLevelEnergyData> results;
+    if (files.empty())
+    {
+        return results;
+    }
+
+    if (memory_limit_mb == 0)
+    {
+        if (has_context_ && context_->memory_monitor)
+        {
+            memory_limit_mb = context_->memory_monitor->get_max_usage() / (1024 * 1024);
+        }
+        else
+        {
+            memory_limit_mb = 2048;
+        }
+    }
+
+    const unsigned int hw_threads = std::max(1u, std::thread::hardware_concurrency());
+    thread_count                  = std::min(thread_count, hw_threads);
+    thread_count                  = std::min(thread_count, static_cast<unsigned int>(files.size()));
+    thread_count                  = std::max(1u, thread_count);
+
+    if (!quiet)
+    {
+        std::cout << "Processing " << files.size() << " files with " << thread_count
+                  << " threads (Memory limit: " << memory_limit_mb << " MB)" << std::endl;
+    }
+
+    std::atomic<size_t> file_index{0};
+    std::atomic<size_t> progress_counter{0};
+    results.resize(files.size());
+    const auto start_time = std::chrono::steady_clock::now();
+
+    auto worker = [&]() {
+        for (;;)
+        {
+            if (g_shutdown_requested.load(std::memory_order_relaxed))
+            {
+                break;
+            }
+
+            const size_t idx = file_index.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= files.size())
+            {
+                break;
+            }
+
+            try
+            {
+                results[idx] = is_extract_au_format_ ? calculate_single_file_energy(files[idx])
+                                                     : calculate_high_level_energy(files[idx]);
+            }
+            catch (const std::exception& e)
+            {
+                if (has_context_ && context_->error_collector)
+                {
+                    context_->error_collector->add_error("Failed to process " + files[idx] + ": " + e.what());
+                }
+                results[idx]        = HighLevelEnergyData(files[idx]);
+                results[idx].status = "ERROR";
+            }
+            progress_counter.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::atomic<bool>        should_stop{false};
+    std::condition_variable  monitor_cv;
+    std::mutex               monitor_cv_mutex;
+    std::thread              monitor_thread;
+
+    if (!quiet && files.size() > 5)
+    {
+        monitor_thread = std::thread([&]() {
+            std::unique_lock<std::mutex> lk(monitor_cv_mutex);
+            while (!should_stop.load(std::memory_order_relaxed) &&
+                   !g_shutdown_requested.load(std::memory_order_relaxed) &&
+                   progress_counter.load(std::memory_order_relaxed) < files.size())
+            {
+                if (monitor_cv.wait_for(lk, std::chrono::milliseconds(500), [&]() {
+                        return should_stop.load(std::memory_order_relaxed) ||
+                               g_shutdown_requested.load(std::memory_order_relaxed);
+                    }))
+                {
+                    break;
+                }
+                monitor_progress(files.size(), progress_counter, start_time, quiet);
+            }
+        });
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(thread_count);
+    for (unsigned int i = 0; i < thread_count; ++i)
+    {
+        workers.emplace_back(worker);
+    }
+
+    for (auto& w : workers)
+    {
+        if (w.joinable())
+        {
+            w.join();
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(monitor_cv_mutex);
+        should_stop.store(true, std::memory_order_relaxed);
+    }
+    monitor_cv.notify_all();
+    if (monitor_thread.joinable())
+    {
+        monitor_thread.join();
+    }
+
+    results.erase(std::remove_if(results.begin(),
+                                 results.end(),
+                                 [](const HighLevelEnergyData& data) {
+                                     return data.filename.empty();
+                                 }),
+                  results.end());
+
+#if defined(__cpp_lib_execution) && HAS_EXECUTION_POLICIES
+    if (results.size() > 100)
+    {
+        std::sort(std::execution::par,
+                  results.begin(),
+                  results.end(),
+                  [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
+                      return compare_results(a, b, sort_column_);
+                  });
+    }
+    else
+#endif
+    {
+        std::sort(results.begin(), results.end(), [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
+            return compare_results(a, b, sort_column_);
+        });
+    }
+
+    if (!quiet)
+    {
+        const auto end_time = std::chrono::steady_clock::now();
+        const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+        std::cout << "Completed processing " << results.size() << " files in " << duration.count() << " ms"
+                  << std::endl;
+    }
+
+    return results;
+}
+
+std::unordered_map<std::string, std::string>
+HighLevelEnergyCalculator::batch_read_files(const std::vector<std::string>& filenames)
+{
+    std::unordered_map<std::string, std::string> file_contents;
+    file_contents.reserve(filenames.size());
+
+    for (const auto& filename : filenames)
+    {
+        std::string content = safe_read_file(filename);
+        if (!content.empty())
+        {
+            file_contents.emplace(filename, std::move(content));
+        }
+    }
+
+    return file_contents;
+}
+
+HighLevelEnergyData HighLevelEnergyCalculator::process_single_file_enhanced(const std::string& filename,
+                                                                            const std::string& /*file_content*/)
+{
+    return calculate_high_level_energy(filename);
+}
+
+// =============================================================================
+// HighLevelEnergyUtils Namespace Implementations
+// =============================================================================
+
 namespace HighLevelEnergyUtils
 {
-
-    // This function needs to be improved to handle larger numbers of files and support more extensions such as .out
-    // This function is replaced by the function findLogFiles in gaussian_extractor.cpp
-    // std::vector<std::string> find_log_files(const std::string& directory) {
-    //    std::vector<std::string> log_files;
-    //
-    //    try {
-    //        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    //            if (entry.is_regular_file() && entry.path().extension() == ".log") {
-    //                log_files.push_back(entry.path().filename().string());
-    //            }
-    //        }
-    //
-    //        std::sort(log_files.begin(), log_files.end());
-    //    } catch (const std::exception& e) {
-    //        std::cerr << "Error finding log files: " << e.what() << std::endl;
-    //    }
-    //
-    //    return log_files;
-    //}
-
     std::string get_current_directory_name()
     {
         try
         {
             return std::filesystem::current_path().filename().string();
         }
-        catch (const std::exception& e)
+        catch (const std::exception&)
         {
             return "unknown";
         }
@@ -2343,78 +2695,94 @@ namespace HighLevelEnergyUtils
 
     bool is_valid_high_level_directory()
     {
-        // Default to configured extension and size via common command defaults
-        // Fallbacks: ".log" and DEFAULT_MAX_FILE_SIZE_MB if config is not available here
-        std::string default_ext    = ".log";
-        size_t      default_max_mb = DEFAULT_MAX_FILE_SIZE_MB;
-
-        std::vector<std::string> filtered_files = findLogFiles(default_ext, default_max_mb);
-        bool                     has_parent     = std::filesystem::exists("../");
-        return !filtered_files.empty() && has_parent;
+        return is_valid_high_level_directory(".log", DEFAULT_MAX_FILE_SIZE_MB);
     }
 
     bool is_valid_high_level_directory(const std::string& extension, size_t max_file_size_mb)
     {
-        std::vector<std::string> filtered_files = findLogFiles(extension, max_file_size_mb);
-        bool                     has_parent     = std::filesystem::exists("../");
-        return !filtered_files.empty() && has_parent;
+        if (!std::filesystem::exists("../"))
+        {
+            return false;
+        }
+        const bool is_log_ext =
+            (extension.length() == 4 && std::tolower(static_cast<unsigned char>(extension[1])) == 'l' &&
+             std::tolower(static_cast<unsigned char>(extension[2])) == 'o' &&
+             std::tolower(static_cast<unsigned char>(extension[3])) == 'g');
+
+        if (is_log_ext)
+        {
+            const std::vector<std::string> extensions = {".log", ".out"};
+            return !findLogFiles(extensions, max_file_size_mb).empty();
+        }
+        return !findLogFiles(extension, max_file_size_mb).empty();
     }
 
     double parse_energy_value(const std::string& line, int field_index)
     {
-        std::istringstream iss(line);
-        std::string        field;
-        for (int i = 0; i < field_index && iss >> field; ++i)
-        {
-            // Continue reading
-        }
-
-        try
-        {
-            return std::stod(field);
-        }
-        catch (const std::exception& e)
-        {
-            return 0.0;
-        }
+        double val = 0.0;
+        return extract_nth_double(line, field_index, val) ? val : 0.0;
     }
 
     std::vector<double> extract_frequencies(const std::string& content)
     {
         std::vector<double> frequencies;
-        std::istringstream  iss(content);
-        std::string         line;
+        std::string_view    sv(content);
+        size_t              pos = 0;
 
-        while (std::getline(iss, line))
+        while (pos < sv.size())
         {
-            if (line.find("Frequencies") != std::string::npos)
+            const size_t     nl   = sv.find('\n', pos);
+            const size_t     end  = (nl == std::string_view::npos) ? sv.size() : nl;
+            std::string_view line = ltrim_sv(sv.substr(pos, end - pos));
+            if (!line.empty() && line.back() == '\r')
             {
-                // Parse frequencies from line like: "Frequencies --   -26.1161    19.3167    45.8905"
-                std::istringstream line_iss(line);
-                std::string        word;
-                bool               found_frequencies = false;
+                line.remove_suffix(1);
+            }
 
-                while (line_iss >> word)
+            if (starts_with_sv(line, "Frequencies"))
+            {
+                size_t       p               = 0;
+                const size_t n               = line.size();
+                bool         after_delimiter = false;
+                while (p < n)
                 {
-                    if (word == "--")
+                    while (p < n && (line[p] == ' ' || line[p] == '\t'))
                     {
-                        found_frequencies = true;
-                        continue;
+                        ++p;
                     }
-                    if (found_frequencies)
+                    if (p >= n)
                     {
-                        try
+                        break;
+                    }
+                    const size_t s = p;
+                    while (p < n && line[p] != ' ' && line[p] != '\t')
+                    {
+                        ++p;
+                    }
+                    const std::string_view tok = line.substr(s, p - s);
+                    if (!after_delimiter)
+                    {
+                        if (tok == "--")
                         {
-                            double freq = std::stod(word);
-                            frequencies.push_back(freq);
+                            after_delimiter = true;
                         }
-                        catch (const std::exception& e)
+                    }
+                    else
+                    {
+                        double val = 0.0;
+                        if (parse_double_sv(tok, val))
                         {
-                            // Skip non-numeric words
+                            frequencies.push_back(val);
                         }
                     }
                 }
             }
+
+            if (nl == std::string_view::npos)
+            {
+                break;
+            }
+            pos = nl + 1;
         }
 
         return frequencies;
@@ -2426,8 +2794,6 @@ namespace HighLevelEnergyUtils
         {
             return 0.0;
         }
-
-        // Return the lowest frequency (most negative if any, otherwise smallest positive)
         return *std::min_element(frequencies.begin(), frequencies.end());
     }
 
@@ -2443,12 +2809,12 @@ namespace HighLevelEnergyUtils
 
     bool validate_temperature(double temp)
     {
-        return temp > 0.0 && temp < 10000.0;  // Reasonable temperature range
+        return temp > 0.0 && temp < 10000.0;
     }
 
     bool validate_concentration(double conc)
     {
-        return conc > 0.0 && conc < 1000.0;  // Reasonable concentration range
+        return conc > 0.0 && conc < 1000.0;
     }
 
     bool validate_energy_data(const HighLevelEnergyData& data)
@@ -2457,299 +2823,3 @@ namespace HighLevelEnergyUtils
     }
 
 }  // namespace HighLevelEnergyUtils
-
-// =============================================================================
-// Enhanced Parallel Processing Implementation
-// =============================================================================
-
-std::vector<HighLevelEnergyData>
-HighLevelEnergyCalculator::process_files_with_thread_pool(const std::vector<std::string>& files,
-                                                          unsigned int                    thread_count,
-                                                          size_t                          memory_limit_mb,
-                                                          bool                            quiet)
-{
-
-    std::vector<HighLevelEnergyData> results;
-
-    if (files.empty())
-    {
-        return results;
-    }
-
-    // Clear file cache at the beginning for fresh processing
-    g_file_cache.clear();
-
-    // Enhanced memory limit calculation
-    if (memory_limit_mb == 0)
-    {
-        if (has_context_ && context_->memory_monitor)
-        {
-            // Get actual available memory instead of max usage
-            size_t system_memory_mb = 4096;  // Default fallback
-            try
-            {
-// Try to get system memory info
-#ifdef _WIN32
-                MEMORYSTATUSEX statex;
-                statex.dwLength = sizeof(statex);
-                if (GlobalMemoryStatusEx(&statex))
-                {
-                    system_memory_mb = static_cast<size_t>(statex.ullAvailPhys / (1024 * 1024));
-                }
-#else
-                long pages     = sysconf(_SC_PHYS_PAGES);
-                long page_size = sysconf(_SC_PAGE_SIZE);
-                if (pages > 0 && page_size > 0)
-                {
-                    system_memory_mb = (pages * page_size) / (1024 * 1024);
-                }
-#endif
-            }
-            catch (...)
-            {
-                // Use fallback value
-            }
-
-            // Use 30-60% of system memory based on thread count
-            double memory_fraction = 0.3 + (thread_count / 48.0) * 0.3;  // 30% to 60%
-            memory_limit_mb        = static_cast<size_t>(system_memory_mb * memory_fraction);
-
-            if (!quiet)
-            {
-                std::cout << "Auto-detected memory limit: " << memory_limit_mb << " MB" << std::endl;
-            }
-        }
-        else
-        {
-            memory_limit_mb = 2048;  // Default 2GB
-        }
-    }
-
-    // Optimize thread count
-    thread_count = std::min(thread_count, std::thread::hardware_concurrency());
-    thread_count = std::max(1u, thread_count);  // Minimum 1 thread
-
-    if (!quiet)
-    {
-        std::cout << "Processing " << files.size() << " files with " << thread_count
-                  << " threads (Memory limit: " << memory_limit_mb << " MB)" << std::endl;
-    }
-
-    // Optimized work-stealing approach instead of thread pool for better performance
-    std::atomic<size_t> file_index{0};
-    results.resize(files.size());
-    std::atomic<size_t> progress_counter{0};
-    auto                start_time = std::chrono::steady_clock::now();
-
-    // Worker function with work stealing
-    auto worker = [&]() {
-        while (true)
-        {
-            if (g_shutdown_requested.load())
-                break;
-
-            size_t idx = file_index.fetch_add(1);
-            if (idx >= files.size())
-                break;
-
-            try
-            {
-                // Process with cached file reading
-                // (extract-au: single-file engine; else two-file high-level engine)
-                results[idx] = is_extract_au_format_ ? calculate_single_file_energy(files[idx])
-                                                     : calculate_high_level_energy(files[idx]);
-                progress_counter.fetch_add(1);
-            }
-            catch (const std::exception& e)
-            {
-                if (has_context_ && context_->error_collector)
-                {
-                    context_->error_collector->add_error("Failed to process " + files[idx] + ": " + e.what());
-                }
-                results[idx]        = HighLevelEnergyData(files[idx]);
-                results[idx].status = "ERROR";
-                progress_counter.fetch_add(1);
-            }
-        }
-    };
-
-    // Start progress monitor thread
-    std::atomic<bool> should_stop{false};
-    std::thread       monitor_thread;
-    if (!quiet && files.size() > 5)
-    {
-        monitor_thread = std::thread([&]() {
-            while (!should_stop.load() && !g_shutdown_requested.load() && progress_counter.load() < files.size())
-            {
-                monitor_progress(files.size(), progress_counter, start_time, quiet);
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            }
-        });
-    }
-
-    // Launch worker threads
-    std::vector<std::thread> workers;
-    workers.reserve(thread_count);
-    for (unsigned i = 0; i < thread_count; ++i)
-    {
-        workers.emplace_back(worker);
-    }
-
-    // Wait for all workers to complete
-    for (auto& w : workers)
-    {
-        if (w.joinable())
-        {
-            w.join();
-        }
-    }
-
-    // Remove any failed results (empty entries)
-    results.erase(std::remove_if(results.begin(),
-                                 results.end(),
-                                 [](const HighLevelEnergyData& data) {
-                                     return data.filename.empty();
-                                 }),
-                  results.end());
-
-    // Stop progress monitor
-    should_stop.store(true);
-    if (monitor_thread.joinable())
-    {
-        monitor_thread.join();
-    }
-
-// Sort results using parallel sort if available
-#ifdef __cpp_lib_execution
-    if (results.size() > 100)
-    {
-    #if HAS_EXECUTION_POLICIES
-        std::sort(std::execution::par,
-                  results.begin(),
-                  results.end(),
-                  [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
-                      return compare_results(a, b, sort_column_);
-                  });
-    #else
-        // Fallback to sequential sort if parallel execution policies are not available
-        std::sort(results.begin(), results.end(), [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
-            return compare_results(a, b, sort_column_);
-        });
-    #endif
-    }
-    else
-    {
-        std::sort(results.begin(), results.end(), [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
-            return compare_results(a, b, sort_column_);
-        });
-    }
-#else
-    std::sort(results.begin(), results.end(), [this](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
-        return compare_results(a, b, sort_column_);
-    });
-#endif
-
-    if (!quiet)
-    {
-        auto end_time = std::chrono::steady_clock::now();
-        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-        std::cout << "Completed processing " << results.size() << " files in " << duration.count() << " ms"
-                  << std::endl;
-    }
-
-    return results;
-}
-
-std::unordered_map<std::string, std::string>
-HighLevelEnergyCalculator::batch_read_files(const std::vector<std::string>& filenames)
-{
-
-    std::unordered_map<std::string, std::string> file_contents;
-
-    // Pre-allocate with expected size
-    file_contents.reserve(filenames.size());
-
-    for (const auto& filename : filenames)
-    {
-        try
-        {
-            // Check file size against the configured limit (CLI/config value via context,
-            // compiled default otherwise) so this path honors --max-file-size like the rest.
-            auto   file_size      = std::filesystem::file_size(filename);
-            size_t max_size_bytes = has_context_ ? context_->max_file_size_mb * 1024 * 1024
-                                               : DEFAULT_MAX_FILE_SIZE_MB * 1024 * 1024;
-            if (file_size > max_size_bytes)
-            {
-                if (has_context_ && context_->error_collector)
-                {
-                    context_->error_collector->add_warning("Skipping large file: " + filename);
-                }
-                continue;
-            }
-
-            // Use the enhanced safe_read_file method
-            std::string content = has_context_ ? safe_read_file(filename) : read_file_content(filename);
-            if (!content.empty())
-            {
-                file_contents[filename] = std::move(content);
-            }
-        }
-        catch (const std::exception& e)
-        {
-            if (has_context_ && context_->error_collector)
-            {
-                context_->error_collector->add_error("Failed to read " + filename + ": " + e.what());
-            }
-        }
-    }
-
-    return file_contents;
-}
-
-HighLevelEnergyData HighLevelEnergyCalculator::process_single_file_enhanced(const std::string& filename,
-                                                                            const std::string& file_content)
-{
-
-    try
-    {
-        // If content is provided, we can avoid duplicate file reading
-        if (!file_content.empty())
-        {
-            // This would require modifying calculate_high_level_energy to accept content
-            // For now, fall back to standard processing
-            return calculate_high_level_energy(filename);
-        }
-        else
-        {
-            return calculate_high_level_energy(filename);
-        }
-    }
-    catch (const std::exception& e)
-    {
-        if (has_context_ && context_->error_collector)
-        {
-            context_->error_collector->add_error("Enhanced processing failed for " + filename + ": " + e.what());
-        }
-
-        HighLevelEnergyData error_data(filename);
-        error_data.status = "ERROR";
-        return error_data;
-    }
-}
-
-ThreadPool& HighLevelEnergyCalculator::get_thread_pool(unsigned int thread_count)
-{
-    if (!thread_pool_ || thread_pool_->is_shutting_down())
-    {
-        // Adjust thread count for cluster safety
-        if (has_context_ && context_->job_resources.scheduler_type != SchedulerType::NONE)
-        {
-            // More conservative on clusters - use half of allocated CPUs
-            thread_count = std::min(thread_count, context_->job_resources.allocated_cpus / 2);
-            thread_count = std::max(1u, thread_count);
-        }
-
-        thread_pool_ = std::make_unique<ThreadPool>(thread_count);
-    }
-    return *thread_pool_;
-}

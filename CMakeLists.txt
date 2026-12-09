@@ -314,6 +314,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME marcus_auto
         COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
                 ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/marcus/test_auto.py)
+    add_test(NAME high_level
+        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/high_level/test_high_level.py)
 endif()
 
 # Print configuration summary
