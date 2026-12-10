@@ -182,7 +182,7 @@ int CheckerCommand::execute_check_done(const CommandContext& context)
                                                 false,
                                                 context.requested_threads,
                                                 context.extension,
-                                                DEFAULT_MAX_FILE_SIZE_MB,  // Default max file size
+                                                context.max_file_size_mb,
                                                 context.job_resources);
 
         // Set memory limit if specified
@@ -244,7 +244,7 @@ int CheckerCommand::execute_check_errors(const CommandContext& context)
                            std::tolower(context.extension[2]) == 'o' && std::tolower(context.extension[3]) == 'g');
         if (is_log_ext)
         {
-            std::vector<std::string> extensions = {".log", ".out", ".LOG", ".OUT", ".Log", ".Out"};
+            std::vector<std::string> extensions = {".log", ".out"};
             if (context.batch_size > 0)
             {
                 log_files = findLogFiles(extensions, context.max_file_size_mb, context.batch_size);
@@ -291,7 +291,7 @@ int CheckerCommand::execute_check_errors(const CommandContext& context)
                                                 false,
                                                 context.requested_threads,
                                                 context.extension,
-                                                DEFAULT_MAX_FILE_SIZE_MB,  // Default max file size
+                                                context.max_file_size_mb,
                                                 context.job_resources);
 
         // Set memory limit if specified
@@ -352,7 +352,7 @@ int CheckerCommand::execute_check_pcm(const CommandContext& context)
                            std::tolower(context.extension[2]) == 'o' && std::tolower(context.extension[3]) == 'g');
         if (is_log_ext)
         {
-            std::vector<std::string> extensions = {".log", ".out", ".LOG", ".OUT", ".Log", ".Out"};
+            std::vector<std::string> extensions = {".log", ".out"};
             if (context.batch_size > 0)
             {
                 log_files = findLogFiles(extensions, context.max_file_size_mb, context.batch_size);
@@ -399,7 +399,7 @@ int CheckerCommand::execute_check_pcm(const CommandContext& context)
                                                 false,
                                                 context.requested_threads,
                                                 context.extension,
-                                                DEFAULT_MAX_FILE_SIZE_MB,  // Default max file size
+                                                context.max_file_size_mb,
                                                 context.job_resources);
 
         // Set memory limit if specified
@@ -460,7 +460,7 @@ int CheckerCommand::execute_check_all(const CommandContext& context)
                            std::tolower(context.extension[2]) == 'o' && std::tolower(context.extension[3]) == 'g');
         if (is_log_ext)
         {
-            std::vector<std::string> extensions = {".log", ".out", ".LOG", ".OUT", ".Log", ".Out"};
+            std::vector<std::string> extensions = {".log", ".out"};
             if (context.batch_size > 0)
             {
                 log_files = findLogFiles(extensions, context.max_file_size_mb, context.batch_size);
@@ -507,7 +507,7 @@ int CheckerCommand::execute_check_all(const CommandContext& context)
                                                 false,
                                                 context.requested_threads,
                                                 context.extension,
-                                                DEFAULT_MAX_FILE_SIZE_MB,  // Default max file size
+                                                context.max_file_size_mb,
                                                 context.job_resources);
 
         // Set memory limit if specified
@@ -599,7 +599,7 @@ int CheckerCommand::execute_check_imaginary(const CommandContext& context)
                                                                       false,
                                                                       context.requested_threads,
                                                                       context.extension,
-                                                                      DEFAULT_MAX_FILE_SIZE_MB,
+                                                                      context.max_file_size_mb,
                                                                       context.job_resources);
 
         if (0 > 0)

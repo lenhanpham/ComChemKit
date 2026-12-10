@@ -38,6 +38,7 @@
 #include "extraction/qc_extractor.h"
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 /**
@@ -462,6 +463,16 @@ private:
      */
 
     /**
+     * @brief Direct completion checking using only the file tail
+     * @param log_file Path to log file to check
+     * @return JobCheckResult with COMPLETED status if normal termination is found
+     *
+     * Checks only the last 10 lines of the log file for "Normal" termination,
+     * avoiding expensive full-file scans on running or incomplete jobs.
+     */
+    JobCheckResult check_completed_directly(const std::string& log_file);
+
+    /**
      * @brief Direct error checking without other status considerations
      * @param log_file Path to log file to check
      * @return JobCheckResult with error-specific analysis
@@ -481,6 +492,29 @@ private:
      * Used by PCM-specific commands that focus only on PCM issues.
      */
     JobCheckResult check_pcm_directly(const std::string& log_file);
+
+    /**
+     * @brief Stream-scan a log file in backward 128 KB chunks for a literal pattern
+     * @param filename Path to log file to scan
+     * @param pattern Literal byte sequence to search for
+     * @return true if the pattern occurs anywhere in the file, false otherwise
+     *
+     * Searches from the end of the file backward in fixed-size chunks with
+     * boundary overlap so patterns near EOF match on the first read without
+     * loading the entire file into memory.
+     */
+    bool file_contains_pattern(const std::string& filename, std::string_view pattern);
+
+    /**
+     * @brief Stream-scan a log file in backward 128 KB chunks for imaginary frequencies
+     * @param log_file Path to log file to scan
+     * @return true if any "Frequencies --" line contains a negative frequency value
+     *
+     * Scans from the end of the file backward (where Gaussian frequency blocks
+     * typically reside) using zero-allocation std::string_view slicing and
+     * stops immediately upon encountering the first negative frequency.
+     */
+    bool has_imaginary_frequency(const std::string& log_file);
 
     /** @} */  // end of IndependentChecking group
 
