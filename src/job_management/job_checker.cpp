@@ -1,13 +1,16 @@
 #include "job_management/job_checker.h"
 #include "utilities/config_manager.h"
-#include <iostream>
-#include <iomanip>
 #include <algorithm>
-#include <chrono>
-#include <thread>
-#include <mutex>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <mutex>
+#include <string_view>
+#include <thread>
 
 // JobChecker Implementation
 JobChecker::JobChecker(std::shared_ptr<ProcessingContext> ctx, bool quiet, bool show_details)
@@ -36,6 +39,7 @@ CheckSummary JobChecker::check_completed_jobs(const std::vector<std::string>& lo
     std::vector<JobCheckResult> completed_jobs;
     std::mutex results_mutex;
     std::atomic<size_t> file_index{0};
+    std::atomic<size_t> processed_count{0};
 
     // Calculate safe thread count
     unsigned int num_threads = calculateSafeThreadCount(context->requested_threads,
@@ -48,31 +52,28 @@ CheckSummary JobChecker::check_completed_jobs(const std::vector<std::string>& lo
 
     // Process files in parallel
     std::vector<std::thread> threads;
+    threads.reserve(num_threads);
     for (unsigned int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&]() {
             size_t index;
-            while ((index = file_index.fetch_add(1)) < log_files.size()) {
-                if (g_shutdown_requested.load()) break;
+            while ((index = file_index.fetch_add(1, std::memory_order_relaxed)) < log_files.size()) {
+                if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
 
                 try {
                     auto file_guard = context->file_manager->acquire();
                     if (!file_guard.is_acquired()) continue;
 
-                    JobCheckResult result = check_job_status(log_files[index]);
+                    // Fast tail-only completion check (never loads full file on running jobs)
+                    JobCheckResult result = check_completed_directly(log_files[index]);
 
-                    {
+                    if (result.status == JobStatus::COMPLETED) {
                         std::lock_guard<std::mutex> lock(results_mutex);
-                        summary.processed_files++;
-
-                        if (result.status == JobStatus::COMPLETED) {
-                            completed_jobs.push_back(result);
-                            summary.matched_files++;
-                        }
+                        completed_jobs.push_back(std::move(result));
                     }
 
-                    // Report progress
-                    if (!quiet_mode && summary.processed_files % 50 == 0) {
-                        report_progress(summary.processed_files, summary.total_files, "checking");
+                    size_t current = processed_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (!quiet_mode && current % 50 == 0) {
+                        report_progress(current, summary.total_files, "checking");
                     }
 
                 } catch (const std::exception& e) {
@@ -87,6 +88,9 @@ CheckSummary JobChecker::check_completed_jobs(const std::vector<std::string>& lo
     for (auto& thread : threads) {
         thread.join();
     }
+
+    summary.processed_files = processed_count.load();
+    summary.matched_files = completed_jobs.size();
 
     if (!quiet_mode && summary.processed_files > 0) {
         report_progress(summary.processed_files, summary.total_files, "checking");
@@ -142,6 +146,7 @@ CheckSummary JobChecker::check_error_jobs(const std::vector<std::string>& log_fi
     std::vector<JobCheckResult> error_jobs;
     std::mutex results_mutex;
     std::atomic<size_t> file_index{0};
+    std::atomic<size_t> processed_count{0};
 
     // Calculate safe thread count
     unsigned int num_threads = calculateSafeThreadCount(context->requested_threads,
@@ -154,11 +159,12 @@ CheckSummary JobChecker::check_error_jobs(const std::vector<std::string>& log_fi
 
     // Process files in parallel
     std::vector<std::thread> threads;
+    threads.reserve(num_threads);
     for (unsigned int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&]() {
             size_t index;
-            while ((index = file_index.fetch_add(1)) < log_files.size()) {
-                if (g_shutdown_requested.load()) break;
+            while ((index = file_index.fetch_add(1, std::memory_order_relaxed)) < log_files.size()) {
+                if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
 
                 try {
                     auto file_guard = context->file_manager->acquire();
@@ -167,19 +173,14 @@ CheckSummary JobChecker::check_error_jobs(const std::vector<std::string>& log_fi
                     // Use direct error checking (independent of job status)
                     JobCheckResult result = check_error_directly(log_files[index]);
 
-                    {
+                    if (result.status == JobStatus::ERROR) {
                         std::lock_guard<std::mutex> lock(results_mutex);
-                        summary.processed_files++;
-
-                        if (result.status == JobStatus::ERROR) {
-                            error_jobs.push_back(result);
-                            summary.matched_files++;
-                        }
+                        error_jobs.push_back(std::move(result));
                     }
 
-                    // Report progress
-                    if (!quiet_mode && summary.processed_files % 50 == 0) {
-                        report_progress(summary.processed_files, summary.total_files, "checking");
+                    size_t current = processed_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (!quiet_mode && current % 50 == 0) {
+                        report_progress(current, summary.total_files, "checking");
                     }
 
                 } catch (const std::exception& e) {
@@ -194,6 +195,9 @@ CheckSummary JobChecker::check_error_jobs(const std::vector<std::string>& log_fi
     for (auto& thread : threads) {
         thread.join();
     }
+
+    summary.processed_files = processed_count.load();
+    summary.matched_files = error_jobs.size();
 
     if (!quiet_mode && summary.processed_files > 0) {
         report_progress(summary.processed_files, summary.total_files, "checking");
@@ -249,6 +253,7 @@ CheckSummary JobChecker::check_pcm_failures(const std::vector<std::string>& log_
     std::vector<JobCheckResult> pcm_failed_jobs;
     std::mutex results_mutex;
     std::atomic<size_t> file_index{0};
+    std::atomic<size_t> processed_count{0};
 
     // Calculate safe thread count
     unsigned int num_threads = calculateSafeThreadCount(context->requested_threads,
@@ -261,11 +266,12 @@ CheckSummary JobChecker::check_pcm_failures(const std::vector<std::string>& log_
 
     // Process files in parallel
     std::vector<std::thread> threads;
+    threads.reserve(num_threads);
     for (unsigned int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&]() {
             size_t index;
-            while ((index = file_index.fetch_add(1)) < log_files.size()) {
-                if (g_shutdown_requested.load()) break;
+            while ((index = file_index.fetch_add(1, std::memory_order_relaxed)) < log_files.size()) {
+                if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
 
                 try {
                     auto file_guard = context->file_manager->acquire();
@@ -274,19 +280,14 @@ CheckSummary JobChecker::check_pcm_failures(const std::vector<std::string>& log_
                     // Use direct PCM checking (independent of job status)
                     JobCheckResult result = check_pcm_directly(log_files[index]);
 
-                    {
+                    if (result.status == JobStatus::PCM_FAILED) {
                         std::lock_guard<std::mutex> lock(results_mutex);
-                        summary.processed_files++;
-
-                        if (result.status == JobStatus::PCM_FAILED) {
-                            pcm_failed_jobs.push_back(result);
-                            summary.matched_files++;
-                        }
+                        pcm_failed_jobs.push_back(std::move(result));
                     }
 
-                    // Report progress
-                    if (!quiet_mode && summary.processed_files % 50 == 0) {
-                        report_progress(summary.processed_files, summary.total_files, "checking");
+                    size_t current = processed_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (!quiet_mode && current % 50 == 0) {
+                        report_progress(current, summary.total_files, "checking");
                     }
 
                 } catch (const std::exception& e) {
@@ -301,6 +302,9 @@ CheckSummary JobChecker::check_pcm_failures(const std::vector<std::string>& log_
     for (auto& thread : threads) {
         thread.join();
     }
+
+    summary.processed_files = processed_count.load();
+    summary.matched_files = pcm_failed_jobs.size();
 
     if (!quiet_mode && summary.processed_files > 0) {
         report_progress(summary.processed_files, summary.total_files, "checking");
@@ -397,18 +401,19 @@ CheckSummary JobChecker::check_all_job_types_optimized(const std::vector<std::st
                     // Single comprehensive status check with priority-based classification
                     JobCheckResult result = check_job_status(log_files[index]);
 
-                    {
+                    if (result.status == JobStatus::COMPLETED ||
+                        result.status == JobStatus::ERROR ||
+                        result.status == JobStatus::PCM_FAILED) {
                         std::lock_guard<std::mutex> lock(results_mutex);
 
                         // Classify based on priority: completed > error > PCM
                         if (result.status == JobStatus::COMPLETED) {
-                            completed_jobs.push_back(result);
+                            completed_jobs.push_back(std::move(result));
                         } else if (result.status == JobStatus::ERROR) {
-                            error_jobs.push_back(result);
-                        } else if (result.status == JobStatus::PCM_FAILED) {
-                            pcm_failed_jobs.push_back(result);
+                            error_jobs.push_back(std::move(result));
+                        } else {
+                            pcm_failed_jobs.push_back(std::move(result));
                         }
-                        // RUNNING and UNKNOWN jobs are not moved
                     }
 
                     size_t current = processed_count.fetch_add(1) + 1;
@@ -539,6 +544,7 @@ CheckSummary JobChecker::check_imaginary_frequencies(const std::vector<std::stri
     std::vector<JobCheckResult> imag_freq_jobs;
     std::mutex results_mutex;
     std::atomic<size_t> file_index{0};
+    std::atomic<size_t> processed_count{0};
 
     unsigned int num_threads = calculateSafeThreadCount(context->requested_threads,
                                                        log_files.size(),
@@ -548,48 +554,30 @@ CheckSummary JobChecker::check_imaginary_frequencies(const std::vector<std::stri
     }
 
     std::vector<std::thread> threads;
+    threads.reserve(num_threads);
     for (unsigned int i = 0; i < num_threads; ++i) {
         threads.emplace_back([&]() {
             size_t index;
-            while ((index = file_index.fetch_add(1)) < log_files.size()) {
-                if (g_shutdown_requested.load()) break;
+            while ((index = file_index.fetch_add(1, std::memory_order_relaxed)) < log_files.size()) {
+                if (g_shutdown_requested.load(std::memory_order_relaxed)) break;
 
                 try {
                     auto file_guard = context->file_manager->acquire();
                     if (!file_guard.is_acquired()) continue;
 
-                    std::string content = read_file_unified(log_files[index], FileReadMode::FULL);
-                    std::istringstream stream(content);
-                    std::string line;
-                    bool has_imag_freq = false;
-
-                    while (std::getline(stream, line)) {
-                        if (line.find("Frequencies --") != std::string::npos) {
-                            std::string freqs_line = line.substr(line.find("--") + 2);
-                            std::istringstream freq_stream(freqs_line);
-                            double freq;
-                            while (freq_stream >> freq) {
-                                if (freq < 0) {
-                                    has_imag_freq = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (has_imag_freq) break;
-                    }
-
-                    std::lock_guard<std::mutex> lock(results_mutex);
-                    summary.processed_files++;
+                    const bool has_imag_freq = has_imaginary_frequency(log_files[index]);
 
                     if (has_imag_freq) {
                         JobCheckResult result(log_files[index], JobStatus::UNKNOWN);
                         result.related_files = find_related_files(log_files[index]);
-                        imag_freq_jobs.push_back(result);
-                        summary.matched_files++;
+
+                        std::lock_guard<std::mutex> lock(results_mutex);
+                        imag_freq_jobs.push_back(std::move(result));
                     }
 
-                    if (!quiet_mode && summary.processed_files % 50 == 0) {
-                        report_progress(summary.processed_files, summary.total_files, "checking");
+                    size_t current = processed_count.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (!quiet_mode && current % 50 == 0) {
+                        report_progress(current, summary.total_files, "checking");
                     }
 
                 } catch (const std::exception& e) {
@@ -603,6 +591,9 @@ CheckSummary JobChecker::check_imaginary_frequencies(const std::vector<std::stri
     for (auto& thread : threads) {
         thread.join();
     }
+
+    summary.processed_files = processed_count.load();
+    summary.matched_files = imag_freq_jobs.size();
 
     if (!quiet_mode && summary.processed_files > 0) {
         report_progress(summary.processed_files, summary.total_files, "checking");
@@ -659,9 +650,8 @@ JobCheckResult JobChecker::check_job_status(const std::string& log_file) {
             return result;
         }
 
-        // Check for PCM failure - use FULL mode since pattern can be anywhere
-        std::string full_content = read_file_unified(log_file, FileReadMode::FULL);
-        if (check_pcm_failure(full_content)) {
+        // Check for PCM failure: check already-read tail first, then stream backward in chunks
+        if (check_pcm_failure(tail_content) || file_contains_pattern(log_file, "failed in PCMMkU")) {
             result.status = JobStatus::PCM_FAILED;
             result.error_message = "failed in PCMMkU";
             result.related_files = find_related_files(log_file);
@@ -690,51 +680,44 @@ bool JobChecker::check_error_termination(const std::string& content, std::string
     // en=$(tail -10 $file_name|grep "Error on")          # Any "Error on" line
     // if [[ ! -z "$n" && -z "$en" ]]; then              # Has Error AND no "Error on"
 
-    std::istringstream iss(content);
-    std::string line;
-    std::vector<std::string> error_lines;  // Store all lines containing "Error"
+    std::string_view view(content);
+    std::string_view last_error_line;
+    bool has_error_on = false;
 
-    // First pass: collect all lines containing "Error"
-    while (std::getline(iss, line)) {
-        if (line.find("Error") != std::string::npos) {
-            error_lines.push_back(line);
+    size_t pos = 0;
+    while (pos < view.size()) {
+        size_t nl = view.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos)
+                                    ? view.substr(pos)
+                                    : view.substr(pos, nl - pos);
+
+        if (line.find("Error") != std::string_view::npos) {
+            last_error_line = line;
             if (show_error_details && !quiet_mode) {
                 std::cerr << "DEBUG: Found Error line: " << line << std::endl;
             }
+            if (!has_error_on && line.find("Error on") != std::string_view::npos) {
+                has_error_on = true;
+                if (show_error_details && !quiet_mode) {
+                    std::cerr << "DEBUG: Found 'Error on' line: " << line << std::endl;
+                }
+            }
         }
+
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
     }
 
-    // If no error lines found, return false
-    if (error_lines.empty()) {
+    if (last_error_line.empty()) {
         if (show_error_details && !quiet_mode) {
             std::cerr << "DEBUG: No error lines found" << std::endl;
         }
         return false;
     }
 
-    // Check specifically within the error lines for "Error on"
-    bool has_error_on = false;
-    std::string last_error_line;
-
-    if (!error_lines.empty()) {
-        // Get the last error line (tail -1 from grep "Error")
-        last_error_line = error_lines.back();
-
-        // Check if any of the error lines contain "Error on"
-        for (const auto& err_line : error_lines) {
-            if (err_line.find("Error on") != std::string::npos) {
-                has_error_on = true;
-                if (show_error_details && !quiet_mode) {
-                    std::cerr << "DEBUG: Found 'Error on' line: " << err_line << std::endl;
-                }
-                break;  // Found at least one, that's enough
-            }
-        }
-    }
-
     // Apply bash logic: has Error AND no "Error on"
-    if (!last_error_line.empty() && !has_error_on) {
-        error_msg = last_error_line;
+    if (!has_error_on) {
+        error_msg.assign(last_error_line.data(), last_error_line.size());
         if (show_error_details && !quiet_mode) {
             std::cerr << "DEBUG: Error detected - Last error: " << last_error_line << std::endl;
         }
@@ -743,7 +726,7 @@ bool JobChecker::check_error_termination(const std::string& content, std::string
 
     if (show_error_details && !quiet_mode) {
         std::cerr << "DEBUG: No error detected - Last error: '" << last_error_line
-                  << "', Has 'Error on': " << (has_error_on ? "true" : "false") << std::endl;
+                  << "', Has 'Error on': true" << std::endl;
     }
 
     return false;
@@ -752,6 +735,28 @@ bool JobChecker::check_error_termination(const std::string& content, std::string
 bool JobChecker::check_pcm_failure(const std::string& content) {
     // Look for "failed in PCMMkU" - matches bash: grep "failed in PCMMkU"
     return content.find("failed in PCMMkU") != std::string::npos;
+}
+
+// Direct completion checking - tail-only, never falls back to full-file reads
+JobCheckResult JobChecker::check_completed_directly(const std::string& log_file) {
+    JobCheckResult result(log_file, JobStatus::UNKNOWN);
+
+    try {
+        std::string tail_content = read_file_unified(log_file, FileReadMode::TAIL, 10);
+
+        if (check_normal_termination(tail_content)) {
+            result.status = JobStatus::COMPLETED;
+            result.related_files = find_related_files(log_file);
+            return result;
+        }
+
+        result.status = JobStatus::RUNNING;
+    } catch (const std::exception& e) {
+        result.status = JobStatus::UNKNOWN;
+        result.error_message = "Failed to read file: " + std::string(e.what());
+    }
+
+    return result;
 }
 
 // Independent error checking - matches bash script exactly
@@ -838,6 +843,171 @@ std::string JobChecker::read_file_content(const std::string& filename) {
     return read_file_unified(filename, FileReadMode::FULL);
 }
 
+bool JobChecker::file_contains_pattern(const std::string& filename, std::string_view pattern) {
+    if (pattern.empty()) return true;
+
+    std::ifstream file(filename, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        throw std::runtime_error("Cannot open file: " + filename);
+    }
+
+    const std::streamoff file_size = file.tellg();
+    if (file_size <= 0 || static_cast<size_t>(file_size) < pattern.size()) {
+        return false;
+    }
+
+    constexpr size_t CHUNK_SIZE = 128 * 1024;
+    const size_t overlap = pattern.size() - 1;
+    thread_local std::vector<char> buffer;
+    if (buffer.size() < CHUNK_SIZE + overlap) {
+        buffer.resize(CHUNK_SIZE + overlap);
+    }
+
+    std::streamoff pos = file_size;
+    size_t carry_len = 0;
+
+    while (pos > 0) {
+        const std::streamoff read_pos = std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(CHUNK_SIZE));
+        const size_t chunk_len = static_cast<size_t>(pos - read_pos);
+
+        // Shift saved head bytes of the previous (later-in-file) chunk right after this chunk
+        if (carry_len > 0) {
+            std::memmove(buffer.data() + chunk_len, buffer.data(), carry_len);
+        }
+
+        file.seekg(read_pos);
+        file.read(buffer.data(), static_cast<std::streamsize>(chunk_len));
+        const size_t actually_read = static_cast<size_t>(file.gcount());
+
+        std::string_view sv(buffer.data(), actually_read + carry_len);
+        if (sv.find(pattern) != std::string_view::npos) {
+            return true;
+        }
+
+        // Keep the first `overlap` bytes of this chunk at buffer[0..carry_len) for the next earlier chunk
+        carry_len = std::min(overlap, actually_read);
+        pos = read_pos;
+    }
+
+    return false;
+}
+
+bool JobChecker::has_imaginary_frequency(const std::string& log_file) {
+    std::ifstream file(log_file, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) {
+        throw std::runtime_error("Cannot open file: " + log_file);
+    }
+
+    const std::streamoff file_size = file.tellg();
+    if (file_size <= 0) {
+        return false;
+    }
+
+    constexpr std::string_view kFreqMarker = "Frequencies --";
+    constexpr size_t CHUNK_SIZE = 128 * 1024;
+    constexpr size_t MAX_CARRY = 1024 * 1024;
+
+    auto scan_view_for_imag_freq = [&](std::string_view sv) -> bool {
+        size_t pos = 0;
+        while ((pos = sv.find(kFreqMarker, pos)) != std::string_view::npos) {
+            const size_t val_start = pos + kFreqMarker.size();
+            const size_t line_end = sv.find('\n', val_start);
+            std::string_view values = (line_end == std::string_view::npos)
+                                          ? sv.substr(val_start)
+                                          : sv.substr(val_start, line_end - val_start);
+
+            // Parse numbers after "Frequencies --" using stack buffer (zero heap allocs)
+            char stack_buf[256];
+            std::string heap_buf;
+            const char* p = nullptr;
+            if (values.size() < sizeof(stack_buf)) {
+                std::memcpy(stack_buf, values.data(), values.size());
+                stack_buf[values.size()] = '\0';
+                p = stack_buf;
+            } else {
+                heap_buf.assign(values.data(), values.size());
+                p = heap_buf.c_str();
+            }
+
+            while (*p != '\0') {
+                char* endptr = nullptr;
+                const double freq = std::strtod(p, &endptr);
+                if (endptr == p) {
+                    break;
+                }
+                if (freq < 0.0) {
+                    return true;
+                }
+                p = endptr;
+            }
+
+            if (line_end == std::string_view::npos) {
+                break;
+            }
+            pos = line_end + 1;
+        }
+        return false;
+    };
+
+    thread_local std::vector<char> chunk_buf;
+    if (chunk_buf.size() < CHUNK_SIZE) {
+        chunk_buf.resize(CHUNK_SIZE);
+    }
+
+    std::string tail_fragment;
+    std::streamoff pos = file_size;
+
+    while (pos > 0) {
+        const std::streamoff read_pos = std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(CHUNK_SIZE));
+        const size_t chunk_len = static_cast<size_t>(pos - read_pos);
+
+        if (chunk_buf.size() < chunk_len + tail_fragment.size()) {
+            chunk_buf.resize(chunk_len + tail_fragment.size());
+        }
+
+        file.seekg(read_pos);
+        file.read(chunk_buf.data(), static_cast<std::streamsize>(chunk_len));
+        const size_t actually_read = static_cast<size_t>(file.gcount());
+
+        if (!tail_fragment.empty()) {
+            std::memcpy(chunk_buf.data() + actually_read, tail_fragment.data(), tail_fragment.size());
+        }
+
+        const size_t total_len = actually_read + tail_fragment.size();
+        std::string_view full_view(chunk_buf.data(), total_len);
+
+        if (read_pos == 0) {
+            return scan_view_for_imag_freq(full_view);
+        }
+
+        const size_t first_nl = full_view.find('\n');
+        if (first_nl == std::string_view::npos) {
+            // Entire chunk has no newline; carry forward up to MAX_CARRY bytes
+            if (total_len <= MAX_CARRY) {
+                tail_fragment.assign(full_view.data(), full_view.size());
+            } else {
+                if (scan_view_for_imag_freq(full_view)) {
+                    return true;
+                }
+                tail_fragment.clear();
+            }
+        } else {
+            // Search complete lines after first_nl; save partial leading line for the next earlier chunk
+            if (scan_view_for_imag_freq(full_view.substr(first_nl + 1))) {
+                return true;
+            }
+            tail_fragment.assign(full_view.data(), first_nl);
+        }
+
+        pos = read_pos;
+    }
+
+    if (!tail_fragment.empty()) {
+        return scan_view_for_imag_freq(tail_fragment);
+    }
+    return false;
+}
+
 std::string JobChecker::read_file_unified(const std::string& filename,
                                           FileReadMode mode,
                                           size_t tail_lines) {
@@ -846,14 +1016,22 @@ std::string JobChecker::read_file_unified(const std::string& filename,
         throw std::runtime_error("Cannot open file: " + filename);
     }
 
-    std::streamsize file_size = file.tellg();
+    const std::streamoff file_size = file.tellg();
+    if (file_size <= 0) {
+        return "";
+    }
 
-    // For FULL mode or empty files, read entire content
-    if (mode == FileReadMode::FULL || file_size == 0) {
+    auto read_entire_file = [&]() -> std::string {
+        std::string content(static_cast<size_t>(file_size), '\0');
         file.seekg(0, std::ios::beg);
-        std::ostringstream buffer;
-        buffer << file.rdbuf();
-        return buffer.str();
+        file.read(&content[0], static_cast<std::streamsize>(file_size));
+        content.resize(static_cast<size_t>(file.gcount()));
+        return content;
+    };
+
+    // For FULL mode, read entire content directly without ostringstream overhead
+    if (mode == FileReadMode::FULL) {
+        return read_entire_file();
     }
 
     // For TAIL or SMART mode
@@ -862,60 +1040,77 @@ std::string JobChecker::read_file_unified(const std::string& filename,
             return "";
         }
 
-        const size_t CHUNK_SIZE = 4096;
-        std::vector<char> buffer(CHUNK_SIZE);
-        std::string accumulated;
-        size_t lines_found = 0;
-        std::streampos pos = file_size;
+        auto slice_tail_lines = [&](const std::string& buf) -> std::string {
+            size_t start_pos = buf.length();
+            size_t newlines_to_find = tail_lines;
 
-        // Read backwards in chunks until we have enough lines (tail_lines + 1 to account for potential trailing newline)
-        while (pos > 0 && lines_found < tail_lines + 1) {
-            // Determine the position and size of the chunk to read
-            std::streampos read_pos = static_cast<std::streampos>(std::max(static_cast<std::streamoff>(0), static_cast<std::streamoff>(pos) - static_cast<std::streamoff>(CHUNK_SIZE)));
-            size_t chunk_to_read = pos - read_pos;
-            pos = read_pos;
-
-            // Seek to the position and read the chunk
-            file.seekg(pos);
-            file.read(buffer.data(), chunk_to_read);
-
-            // Prepend the chunk to the accumulated string
-            accumulated.insert(0, buffer.data(), chunk_to_read);
-
-            // Count newlines in the accumulated string
-            lines_found = std::count(accumulated.begin(), accumulated.end(), '\n');
-        }
-
-        // Find the starting position of the desired lines
-        size_t start_pos = accumulated.length();
-        size_t newlines_to_find = tail_lines;
-
-        // If the accumulated string ends with a newline, we might need to adjust start_pos to not include it if it's the very last character
-        // However, the logic below correctly handles finding the nth newline from the end.
-
-        // Iterate backwards to find the (tail_lines)-th newline character from the end of the accumulated string
-        while (start_pos > 0 && newlines_to_find > 0) {
-            start_pos--;
-            if (accumulated[start_pos] == '\n') {
-                newlines_to_find--;
+            while (start_pos > 0 && newlines_to_find > 0) {
+                start_pos--;
+                if (buf[start_pos] == '\n') {
+                    newlines_to_find--;
+                }
             }
+
+            if (start_pos > 0) {
+                return buf.substr(start_pos + 1);
+            }
+            return buf;
+        };
+
+        // Fast single-read path sized for typical Gaussian line lengths (~80-160 bytes)
+        const size_t initial_window = (tail_lines <= 20)
+                                          ? 4096
+                                          : std::max<size_t>(16384, tail_lines * 160);
+        std::streamoff pos = file_size;
+        const std::streamoff first_read_pos =
+            std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(initial_window));
+        const size_t first_chunk_len = static_cast<size_t>(pos - first_read_pos);
+
+        std::string first_chunk(first_chunk_len, '\0');
+        file.seekg(first_read_pos);
+        file.read(&first_chunk[0], static_cast<std::streamsize>(first_chunk_len));
+        first_chunk.resize(static_cast<size_t>(file.gcount()));
+
+        size_t lines_found = static_cast<size_t>(std::count(first_chunk.begin(), first_chunk.end(), '\n'));
+        pos = first_read_pos;
+
+        if (pos == 0 || lines_found >= tail_lines + 1) {
+            return slice_tail_lines(first_chunk);
         }
 
-        // If we found the start position (meaning we found enough newlines)
-        if (start_pos > 0) {
-            // Return the substring starting after the found newline
-            return accumulated.substr(start_pos + 1);
-        } else {
-            // If start_pos is 0, it means the file has fewer than tail_lines lines, so return the whole accumulated string
-            return accumulated;
+        // Slow path for unusually long lines: collect chunks in reverse, concatenate once (O(N))
+        std::vector<std::string> chunks;
+        chunks.push_back(std::move(first_chunk));
+        size_t total_bytes = chunks.back().size();
+        constexpr size_t EXTRA_CHUNK_SIZE = 16384;
+
+        while (pos > 0 && lines_found < tail_lines + 1) {
+            const std::streamoff read_pos =
+                std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(EXTRA_CHUNK_SIZE));
+            const size_t chunk_len = static_cast<size_t>(pos - read_pos);
+
+            std::string chunk(chunk_len, '\0');
+            file.seekg(read_pos);
+            file.read(&chunk[0], static_cast<std::streamsize>(chunk_len));
+            chunk.resize(static_cast<size_t>(file.gcount()));
+
+            lines_found += static_cast<size_t>(std::count(chunk.begin(), chunk.end(), '\n'));
+            total_bytes += chunk.size();
+            chunks.push_back(std::move(chunk));
+            pos = read_pos;
         }
+
+        std::string accumulated;
+        accumulated.reserve(total_bytes);
+        for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
+            accumulated.append(*it);
+        }
+
+        return slice_tail_lines(accumulated);
     }
 
-    // Fallback for any other case (e.g., mode is not FULL, TAIL, or SMART)
-    file.seekg(0, std::ios::beg);
-    std::ostringstream buffer;
-    buffer << file.rdbuf();
-    return buffer.str();
+    // Fallback for any other mode
+    return read_entire_file();
 }
 
 
