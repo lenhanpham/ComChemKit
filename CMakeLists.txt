@@ -185,6 +185,10 @@ target_include_directories(cck
 # Find required packages
 find_package(Threads REQUIRED)
 
+target_compile_definitions(cck PRIVATE
+    $<$<CONFIG:Debug>:DEBUG_BUILD>
+)
+
 # Compiler and platform specific settings
 if(MSVC)
     target_compile_options(cck PRIVATE
