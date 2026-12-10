@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -229,6 +230,7 @@ void IVCoordCommand::parse_args(int argc, char* argv[], int& i, CommandContext& 
 // ---------------------------------------------------------------------------
 int IVCoordCommand::execute(const CommandContext& context)
 {
+    const auto start_time = std::chrono::high_resolution_clock::now();
     // -----------------------------------------------------------------------
     // Build input file list
     // -----------------------------------------------------------------------
@@ -389,6 +391,14 @@ int IVCoordCommand::execute(const CommandContext& context)
 
     for (auto& t : threads)
         t.join();
+
+    if (!context.quiet)
+    {
+        const auto                          end_time = std::chrono::high_resolution_clock::now();
+        const std::chrono::duration<double> duration = end_time - start_time;
+        std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << duration.count()
+                  << " seconds" << std::endl;
+    }
 
     return exit_code.load();
 }

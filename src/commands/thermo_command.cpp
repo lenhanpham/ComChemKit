@@ -3,6 +3,8 @@
 #include "thermo/help_utils.h"
 #include "commands/signal_handler.h"
 #include "thermo/thermo.h"
+#include <chrono>
+#include <iomanip>
 #include <iostream>
 #include <fstream>
 #include <string>
@@ -351,6 +353,7 @@ void ThermoCommand::parse_args(int argc, char* argv[], int& i, CommandContext& c
 
 int ThermoCommand::execute(const CommandContext& context)
 {
+    const auto start_time = std::chrono::high_resolution_clock::now();
     // Help topics are owned by the thermo module. If parse_args captured
     // --help-input / --help-output / --help-settings / --help-<opt>, honor it here
     // too so registry-direct callers (interactive mode, tests) also work.
@@ -427,6 +430,10 @@ int ThermoCommand::execute(const CommandContext& context)
                         std::cout << "  " << file << std::endl;
                     }
                 }
+                const auto                          end_time = std::chrono::high_resolution_clock::now();
+                const std::chrono::duration<double> duration = end_time - start_time;
+                std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << duration.count()
+                          << " seconds" << std::endl;
             }
             return 0;
         }

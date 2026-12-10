@@ -1026,7 +1026,7 @@ void JobChecker::print_summary(const CheckSummary& summary, const std::string& o
         std::cout << "Failed moves: " << summary.failed_moves << std::endl;
     }
 
-    std::cout << "Execution time: " << std::fixed << std::setprecision(3)
+    std::cout << "Total execution time: " << std::fixed << std::setprecision(3)
               << summary.execution_time << " seconds" << std::endl;
 
     if (!summary.errors.empty()) {

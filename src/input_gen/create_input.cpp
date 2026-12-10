@@ -1273,7 +1273,7 @@ void CreateInput::print_summary(const CreateSummary& summary, const std::string&
     std::cout << "Files created: " << summary.created_files << std::endl;
     std::cout << "Files skipped: " << summary.skipped_files << std::endl;
     std::cout << "Files failed: " << summary.failed_files << std::endl;
-    std::cout << "Execution time: " << std::fixed << std::setprecision(3) << summary.execution_time << " seconds"
+    std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << summary.execution_time << " seconds"
               << std::endl;
 
     if (!summary.errors.empty())
