@@ -4,11 +4,14 @@
 #include "commands/signal_handler.h"
 #include "utilities/config_manager.h"
 #include "extraction/qc_extractor.h"
+#include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cctype>
 #include <thread>
 #include <filesystem>
 #include <atomic>
@@ -299,6 +302,7 @@ void ExtractAuCommand::parse_args(int argc, char* argv[], int& i, CommandContext
 
 int ExtractAuCommand::execute(const CommandContext& context)
 {
+    const auto start_time = std::chrono::high_resolution_clock::now();
 
     // Show warnings if any
     if (!context.warnings.empty() && !context.quiet)
@@ -359,22 +363,27 @@ int ExtractAuCommand::execute(const CommandContext& context)
     try
     {
         // Find log files in the current directory (single-file mode: no parent lookup).
-        std::vector<std::string> log_files;
-        if (context.batch_size > 0)
+        // Matches default ".log" -> {".log", ".out"} case-insensitive discovery used by extract/high-kj/high-au.
+        const bool is_log_ext =
+            (context.extension.length() == 4 &&
+             std::tolower(static_cast<unsigned char>(context.extension[1])) == 'l' &&
+             std::tolower(static_cast<unsigned char>(context.extension[2])) == 'o' &&
+             std::tolower(static_cast<unsigned char>(context.extension[3])) == 'g');
+
+        std::vector<std::string> filtered_files;
+        if (is_log_ext)
         {
-            log_files = findLogFiles(context.extension, context.max_file_size_mb, context.batch_size);
+            const std::vector<std::string> extensions = {".log", ".out"};
+            filtered_files = (context.batch_size > 0)
+                                 ? findLogFiles(extensions, context.max_file_size_mb, context.batch_size)
+                                 : findLogFiles(extensions, context.max_file_size_mb);
         }
         else
         {
-            log_files = findLogFiles(context.extension, context.max_file_size_mb);
+            filtered_files = (context.batch_size > 0)
+                                 ? findLogFiles(context.extension, context.max_file_size_mb, context.batch_size)
+                                 : findLogFiles(context.extension, context.max_file_size_mb);
         }
-        std::vector<std::string> filtered_files;
-        std::copy_if(log_files.begin(),
-                     log_files.end(),
-                     std::back_inserter(filtered_files),
-                     [&context](const std::string& file) {
-                         return file.find(context.extension) != std::string::npos;
-                     });
 
         if (!context.quiet)
         {
@@ -440,6 +449,7 @@ int ExtractAuCommand::execute(const CommandContext& context)
                                                                       context.extension,
                                                                       context.max_file_size_mb,
                                                                       job_resources);
+        processing_context->memory_monitor->set_memory_limit(job_resources.allocated_memory_mb);
 
         // Single-file calculator in extract-au mode (9-column layout, no Status column).
         HighLevelEnergyCalculator calculator(
@@ -452,27 +462,8 @@ int ExtractAuCommand::execute(const CommandContext& context)
         calculator.set_ravib(ravib);
 
         // Process each file with the single-file engine (sequential or parallel).
-        std::vector<HighLevelEnergyData> results;
-        if (thread_count > 1 && filtered_files.size() > 1)
-        {
-            results = calculator.process_files_with_limits(filtered_files, thread_count, memory_limit_mb, context.quiet);
-        }
-        else
-        {
-            results.reserve(filtered_files.size());
-            for (const auto& file : filtered_files)
-            {
-                if (g_shutdown_requested.load())
-                    break;
-                results.push_back(calculator.calculate_single_file_energy(file));
-            }
-            std::sort(results.begin(), results.end(), [&](const HighLevelEnergyData& a, const HighLevelEnergyData& b) {
-                // 9-column extract-au mapping via the calculator flag.
-                HighLevelEnergyCalculator& nc = const_cast<HighLevelEnergyCalculator&>(calculator);
-                (void)nc;
-                return calculator.compare_results_public(a, b, sort_column);
-            });
-        }
+        std::vector<HighLevelEnergyData> results = calculator.process_files_with_limits(
+            filtered_files, thread_count, job_resources.allocated_memory_mb, context.quiet);
 
         if (processing_context->error_collector->has_errors())
         {
@@ -542,7 +533,11 @@ int ExtractAuCommand::execute(const CommandContext& context)
 
             if (!context.quiet)
             {
+                const auto                          end_time = std::chrono::high_resolution_clock::now();
+                const std::chrono::duration<double> duration = end_time - start_time;
                 std::cout << "\nResults saved to: " << output_filename << std::endl;
+                std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << duration.count()
+                          << " seconds" << std::endl;
 
                 auto peak_memory = processing_context->memory_monitor->get_peak_usage();
                 std::cout << "Peak memory usage: " << formatMemorySize(peak_memory) << std::endl;

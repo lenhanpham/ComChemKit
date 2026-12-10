@@ -324,6 +324,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME extract_xyz
         COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
                 ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/extract-xyz/test_xyz.py)
+    add_test(NAME extract
+        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gaussian/test_extract.py)
 endif()
 
 # Print configuration summary

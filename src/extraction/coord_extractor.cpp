@@ -721,7 +721,7 @@ void CoordExtractor::print_summary(const ExtractSummary& summary, const std::str
     std::cout << "Moved to final: " << summary.moved_to_final << std::endl;
     std::cout << "Moved to running: " << summary.moved_to_running << std::endl;
     std::cout << "Files failed: " << summary.failed_files << std::endl;
-    std::cout << "Execution time: " << std::fixed << std::setprecision(3) << summary.execution_time << " seconds"
+    std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << summary.execution_time << " seconds"
               << std::endl;
 
     if (!summary.errors.empty())
