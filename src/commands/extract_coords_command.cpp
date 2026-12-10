@@ -145,11 +145,14 @@ int ExtractCoordsCommand::execute(const CommandContext& context)
         {
             // Find all log files
             // If using default extension (.log), search for both .log and .out files (case-insensitive)
-            bool is_log_ext = (context.extension.length() == 4 && std::tolower(context.extension[1]) == 'l' &&
-                               std::tolower(context.extension[2]) == 'o' && std::tolower(context.extension[3]) == 'g');
+            bool is_log_ext = (context.extension.length() == 4 &&
+                               std::tolower(static_cast<unsigned char>(context.extension[1])) == 'l' &&
+                               std::tolower(static_cast<unsigned char>(context.extension[2])) == 'o' &&
+                               std::tolower(static_cast<unsigned char>(context.extension[3])) == 'g');
             if (is_log_ext)
             {
-                std::vector<std::string> extensions = {".log", ".out", ".LOG", ".OUT", ".Log", ".Out"};
+                // findLogFiles() performs case-insensitive extension matching
+                std::vector<std::string> extensions = {".log", ".out"};
                 if (context.batch_size > 0)
                 {
                     log_files = findLogFiles(extensions, context.max_file_size_mb, context.batch_size);

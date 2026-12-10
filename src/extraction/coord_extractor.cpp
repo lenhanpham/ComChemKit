@@ -1,21 +1,290 @@
+/**
+ * @file coord_extractor.cpp
+ * @brief High-throughput backward-chunked coordinate extraction for Gaussian log files
+ * @author Le Nhan Pham
+ * @date 2025
+ *
+ * Extracts the final complete Cartesian orientation block from Gaussian log files
+ * by reading backward from EOF in 128 KB chunks using std::string_view (avoiding
+ * full-file loads on Opt+Freq and NoSymm jobs), determines job completion status
+ * from the trailing 4 KB in the same file open, and writes buffered XYZ files
+ * directly into status-specific output directories.
+ */
+
 #include "extraction/coord_extractor.h"
 #include "job_management/job_checker.h"
 #include "utilities/utils.h"
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
-#include <unordered_set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
-// External global for shutdown
 extern std::atomic<bool> g_shutdown_requested;
+
+namespace
+{
+    /// Backward scan chunk size (128 KB).
+    constexpr size_t BACKWARD_CHUNK_BYTES = 128 * 1024;
+
+    /// Overlap across chunk boundaries so orientation headers are never split.
+    constexpr size_t CHUNK_OVERLAP_BYTES = 64;
+
+    /// Initial tail window for 10-line status detection (4 KB holds ~55 Gaussian lines).
+    constexpr std::streamoff STATUS_TAIL_BYTES = 4096;
+
+    /// Number of trailing lines checked for "Normal termination of Gaussian".
+    constexpr size_t STATUS_TAIL_LINES = 10;
+
+    struct AtomCoord
+    {
+        int    atomic_num;
+        double x;
+        double y;
+        double z;
+    };
+
+    inline bool parse_int_sv(std::string_view tok, int& out) noexcept
+    {
+        if (tok.empty())
+        {
+            return false;
+        }
+        int val = 0;
+        auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), val);
+        if (ec == std::errc{} && ptr == tok.data() + tok.size())
+        {
+            out = val;
+            return true;
+        }
+        return false;
+    }
+
+    inline bool parse_double_sv(std::string_view tok, double& out) noexcept
+    {
+        if (tok.empty() || tok.size() >= 63)
+        {
+            return false;
+        }
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
+        if (tok.find_first_of("Dd") == std::string_view::npos)
+        {
+            std::string_view clean = tok;
+            if (clean.front() == '+')
+            {
+                clean.remove_prefix(1);
+            }
+            if (!clean.empty())
+            {
+                double val = 0.0;
+                auto [ptr, ec] = std::from_chars(clean.data(), clean.data() + clean.size(), val);
+                if (ec == std::errc{} && ptr == clean.data() + clean.size() && std::isfinite(val))
+                {
+                    out = val;
+                    return true;
+                }
+            }
+            return false;
+        }
+#endif
+        char buf[64];
+        for (size_t i = 0; i < tok.size(); ++i)
+        {
+            const char c = tok[i];
+            buf[i]       = (c == 'D' || c == 'd') ? 'E' : c;
+        }
+        buf[tok.size()] = '\0';
+        char*  endptr   = nullptr;
+        double val      = std::strtod(buf, &endptr);
+        if (endptr == buf + tok.size() && std::isfinite(val))
+        {
+            out = val;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * @brief Parse one Gaussian orientation coordinate line: "center atomic_num type x y z".
+     */
+    inline bool parse_coord_line(std::string_view line, AtomCoord& out) noexcept
+    {
+        std::string_view toks[6];
+        size_t           pos   = 0;
+        const size_t     n     = line.size();
+        int              count = 0;
+
+        while (pos < n && count < 6)
+        {
+            while (pos < n && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r'))
+            {
+                ++pos;
+            }
+            if (pos >= n)
+            {
+                break;
+            }
+            const size_t start = pos;
+            while (pos < n && line[pos] != ' ' && line[pos] != '\t' && line[pos] != '\r')
+            {
+                ++pos;
+            }
+            toks[count++] = line.substr(start, pos - start);
+        }
+
+        if (count < 6)
+        {
+            return false;
+        }
+
+        int center = 0;
+        int type   = 0;
+        return parse_int_sv(toks[0], center) && parse_int_sv(toks[1], out.atomic_num) &&
+               parse_int_sv(toks[2], type) && parse_double_sv(toks[3], out.x) && parse_double_sv(toks[4], out.y) &&
+               parse_double_sv(toks[5], out.z);
+    }
+
+    /**
+     * @brief Extract the last `max_lines` lines from a trailing byte window.
+     */
+    bool slice_last_n_lines(std::string_view  window,
+                            bool              is_complete_file,
+                            size_t            max_lines,
+                            std::string_view& out_slice) noexcept
+    {
+        if (window.empty())
+        {
+            out_slice = window;
+            return true;
+        }
+        std::string_view trimmed = window;
+        if (trimmed.back() == '\n')
+        {
+            trimmed.remove_suffix(1);
+        }
+        size_t lines_found = 0;
+        size_t pos         = trimmed.size();
+        while (pos > 0)
+        {
+            --pos;
+            if (trimmed[pos] == '\n')
+            {
+                if (++lines_found == max_lines)
+                {
+                    ++pos;
+                    out_slice = window.substr(pos);
+                    return true;
+                }
+            }
+        }
+        if (is_complete_file)
+        {
+            out_slice = window;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * @brief Determine completion status from the last 10 lines of an already-open binary stream.
+     */
+    JobStatus detect_status_from_open_file(std::ifstream&     file,
+                                           std::streamoff     file_size,
+                                           const std::string& log_file)
+    {
+        char                 tail_buf[STATUS_TAIL_BYTES];
+        const std::streamoff tail_len    = std::min<std::streamoff>(file_size, STATUS_TAIL_BYTES);
+        const std::streamoff tail_offset = file_size - tail_len;
+
+        file.clear();
+        file.seekg(tail_offset, std::ios::beg);
+        file.read(tail_buf, tail_len);
+        const auto got = static_cast<size_t>(file.gcount());
+
+        std::string_view tail_slice;
+        if (slice_last_n_lines(std::string_view(tail_buf, got), tail_offset == 0, STATUS_TAIL_LINES, tail_slice))
+        {
+            return (tail_slice.find("Normal termination of Gaussian") != std::string_view::npos)
+                       ? JobStatus::COMPLETED
+                       : JobStatus::RUNNING;
+        }
+
+        // Rare fallback when 10 lines exceed 4 KB
+        const std::string fallback = Utils::read_file_unified(log_file, FileReadMode::TAIL, STATUS_TAIL_LINES);
+        return (fallback.find("Normal termination of Gaussian") != std::string::npos) ? JobStatus::COMPLETED
+                                                                                     : JobStatus::RUNNING;
+    }
+
+    /**
+     * @brief Parse a complete Gaussian orientation table starting at `header_offset`.
+     *
+     * Expects 5 header lines (orientation title + 4 table header lines), followed by
+     * one or more coordinate lines terminated by a "----" separator line. Returns false
+     * if the table is truncated (e.g. a running job caught mid-write at EOF), allowing
+     * the caller to continue scanning backward to the previous complete orientation.
+     */
+    bool try_parse_orientation_at(std::ifstream&          file,
+                                  std::streamoff          header_offset,
+                                  std::vector<AtomCoord>& atoms,
+                                  std::string&            last_error)
+    {
+        atoms.clear();
+        file.clear();
+        file.seekg(header_offset, std::ios::beg);
+
+        std::string line;
+        for (int skip = 0; skip < 5; ++skip)
+        {
+            if (!std::getline(file, line))
+            {
+                last_error = "No end delimiter found for orientation section";
+                return false;
+            }
+        }
+
+        while (std::getline(file, line))
+        {
+            if (line.find("----") != std::string::npos)
+            {
+                if (atoms.empty())
+                {
+                    last_error = "Invalid number of atoms";
+                    return false;
+                }
+                return true;
+            }
+
+            AtomCoord atom{};
+            if (!parse_coord_line(line, atom))
+            {
+                last_error = "Failed to parse coordinate line: " + line;
+                atoms.clear();
+                return false;
+            }
+            atoms.push_back(atom);
+        }
+
+        last_error = "No end delimiter found for orientation section";
+        atoms.clear();
+        return false;
+    }
+
+}  // namespace
 
 CoordExtractor::CoordExtractor(std::shared_ptr<ProcessingContext> ctx, bool quiet) : context(ctx), quiet_mode(quiet) {}
 
@@ -32,17 +301,15 @@ ExtractSummary CoordExtractor::extract_coordinates(const std::vector<std::string
         std::cout << "Extracting coordinates..." << std::endl;
     }
 
-    // First, identify conflicting base names
+    // Identify conflicting base names (same stem with multiple extensions)
     std::unordered_map<std::string, std::vector<std::string>> base_name_map;
+    base_name_map.reserve(log_files.size());
     for (const auto& log_file : log_files)
     {
         std::filesystem::path path(log_file);
-        std::string           base_name = path.stem().string();
-        std::string           extension = path.extension().string();
-        base_name_map[base_name].push_back(extension);
+        base_name_map[path.stem().string()].push_back(path.extension().string());
     }
 
-    // Identify which base names have conflicts (multiple extensions)
     std::unordered_set<std::string> conflicting_base_names;
     for (const auto& [base_name, extensions] : base_name_map)
     {
@@ -52,48 +319,74 @@ ExtractSummary CoordExtractor::extract_coordinates(const std::vector<std::string
         }
     }
 
-    // Thread-safe containers
-    std::vector<std::pair<std::string, JobStatus>> successful_extractions;  // xyz_file, status
-    std::mutex                                     results_mutex;
-    std::atomic<size_t>                            file_index{0};
+    // Compute destination directory names once before launching workers;
+    // directories are created lazily on first write.
+    const std::string cwd_name    = get_current_directory_name();
+    const std::string final_dir   = cwd_name + "_final_coord";
+    const std::string running_dir = cwd_name + "_running_coord";
+    std::mutex        dir_mutex;
+    bool              final_dir_created   = false;
+    bool              running_dir_created = false;
 
-    // Calculate safe thread count
+    std::mutex          results_mutex;
+    std::atomic<size_t> file_index{0};
+    std::atomic<size_t> processed_counter{0};
+
     unsigned int num_threads = calculateSafeThreadCount(
-        context->requested_threads ? context->requested_threads : 0, log_files.size(), context->job_resources);
+        context->requested_threads ? context->requested_threads : 0,
+        static_cast<unsigned int>(log_files.size()),
+        context->job_resources);
 
     if (!quiet_mode)
     {
         std::cout << "Using " << num_threads << " threads" << std::endl;
     }
 
-    // Process files in parallel
     std::vector<std::thread> threads;
+    threads.reserve(num_threads);
     for (unsigned int i = 0; i < num_threads; ++i)
     {
         threads.emplace_back([&]() {
             size_t index;
-            while ((index = file_index.fetch_add(1)) < log_files.size())
+            while ((index = file_index.fetch_add(1, std::memory_order_relaxed)) < log_files.size())
             {
-                if (g_shutdown_requested.load())
+                if (g_shutdown_requested.load(std::memory_order_relaxed))
+                {
                     break;
+                }
 
                 try
                 {
                     auto file_guard = context->file_manager->acquire();
                     if (!file_guard.is_acquired())
+                    {
                         continue;
+                    }
 
                     std::string error_msg;
-                    auto [success, status] = extract_from_file(log_files[index], conflicting_base_names, error_msg);
+                    auto [success, status] = extract_from_file(log_files[index],
+                                                               conflicting_base_names,
+                                                               final_dir,
+                                                               running_dir,
+                                                               dir_mutex,
+                                                               final_dir_created,
+                                                               running_dir_created,
+                                                               error_msg);
 
                     {
                         std::lock_guard<std::mutex> lock(results_mutex);
                         summary.processed_files++;
                         if (success)
                         {
-                            std::string xyz_file = generate_xyz_filename(log_files[index], conflicting_base_names);
-                            successful_extractions.emplace_back(xyz_file, status);
                             summary.extracted_files++;
+                            if (status == JobStatus::COMPLETED)
+                            {
+                                summary.moved_to_final++;
+                            }
+                            else
+                            {
+                                summary.moved_to_running++;
+                            }
                         }
                         else
                         {
@@ -105,22 +398,23 @@ ExtractSummary CoordExtractor::extract_coordinates(const std::vector<std::string
                         }
                     }
 
-                    // Report progress
-                    if (!quiet_mode && summary.processed_files % 50 == 0)
+                    const size_t done = processed_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (!quiet_mode && done % 50 == 0)
                     {
-                        report_progress(summary.processed_files, summary.total_files);
+                        std::lock_guard<std::mutex> lock(results_mutex);
+                        report_progress(done, summary.total_files);
                     }
                 }
                 catch (const std::exception& e)
                 {
                     std::lock_guard<std::mutex> lock(results_mutex);
+                    summary.failed_files++;
                     summary.errors.push_back("Exception extracting " + log_files[index] + ": " + e.what());
                 }
             }
         });
     }
 
-    // Wait for completion
     for (auto& thread : threads)
     {
         thread.join();
@@ -132,39 +426,6 @@ ExtractSummary CoordExtractor::extract_coordinates(const std::vector<std::string
         std::cout << std::endl;
     }
 
-    // Move extracted XYZ files (avoid duplicates)
-    std::unordered_set<std::string> moved_files;
-    for (const auto& [xyz_file, status] : successful_extractions)
-    {
-        // Skip if this XYZ file has already been moved
-        if (moved_files.find(xyz_file) != moved_files.end())
-        {
-            continue;
-        }
-
-        std::string move_error;
-        if (move_xyz_file(xyz_file, status, move_error))
-        {
-            moved_files.insert(xyz_file);
-            if (status == JobStatus::COMPLETED)
-            {
-                summary.moved_to_final++;
-            }
-            else
-            {
-                summary.moved_to_running++;
-            }
-        }
-        else
-        {
-            summary.failed_files++;
-            if (!move_error.empty())
-            {
-                summary.errors.push_back(move_error);
-            }
-        }
-    }
-
     auto end_time          = std::chrono::high_resolution_clock::now();
     summary.execution_time = std::chrono::duration<double>(end_time - start_time).count();
 
@@ -174,130 +435,180 @@ ExtractSummary CoordExtractor::extract_coordinates(const std::vector<std::string
 std::pair<bool, JobStatus>
 CoordExtractor::extract_from_file(const std::string&                     log_file,
                                   const std::unordered_set<std::string>& conflicting_base_names,
+                                  const std::string&                     final_dir,
+                                  const std::string&                     running_dir,
+                                  std::mutex&                            dir_mutex,
+                                  bool&                                  final_dir_created,
+                                  bool&                                  running_dir_created,
                                   std::string&                           error_msg)
 {
     try
     {
-        // Use SMART mode to read file, looking for orientation section
-        std::string content = Utils::read_file_unified(log_file, FileReadMode::SMART, 1000, "Standard orientation:");
-
-        // Parse into lines
-        std::vector<std::string> lines;
-        std::istringstream       iss(content);
-        std::string              line;
-        while (std::getline(iss, line))
+        std::ifstream file(log_file, std::ios::binary | std::ios::ate);
+        if (!file.is_open())
         {
-            lines.push_back(line);
+            error_msg = "Cannot open file: " + log_file;
+            return {false, JobStatus::UNKNOWN};
         }
 
-        // Search backward for the last orientation header
-        int start = -1;
-        for (int i = static_cast<int>(lines.size()) - 1; i >= 0; --i)
-        {
-            if (lines[i].find("Standard orientation:") != std::string::npos ||
-                lines[i].find("Input orientation:") != std::string::npos)
-            {
-                start = i;
-                break;
-            }
-        }
-
-        if (start == -1)
+        const std::streamoff file_size = file.tellg();
+        if (file_size <= 0)
         {
             error_msg = "No orientation section found";
             return {false, JobStatus::UNKNOWN};
         }
 
-        // Find end of section
-        int end = -1;
-        for (int m = start + 5; m < static_cast<int>(lines.size()); ++m)
+        // 1. Determine job status from the last 10 lines (no second file open)
+        const JobStatus status = detect_status_from_open_file(file, file_size, log_file);
+
+        // 2. Scan backward from EOF in 128 KB chunks for the last complete orientation block.
+        //    Matches either "Standard orientation:" or "Input orientation:" (supporting NoSymm
+        //    logs without falling back to a full-file read). If the very last block is truncated
+        //    (e.g. a running job caught mid-write), continues backward to the previous complete block.
+        thread_local std::vector<char> chunk_buf(BACKWARD_CHUNK_BYTES + CHUNK_OVERLAP_BYTES);
+        if (chunk_buf.size() < BACKWARD_CHUNK_BYTES + CHUNK_OVERLAP_BYTES)
         {
-            if (lines[m].find("----") != std::string::npos)
+            chunk_buf.resize(BACKWARD_CHUNK_BYTES + CHUNK_OVERLAP_BYTES);
+        }
+
+        std::vector<AtomCoord> atoms;
+        bool                   found_complete = false;
+        std::string            last_parse_err = "No orientation section found";
+
+        std::streamoff chunk_end = file_size;
+        while (chunk_end > 0 && !found_complete)
+        {
+            if (g_shutdown_requested.load(std::memory_order_relaxed))
             {
-                end = m;
-                break;
-            }
-        }
-
-        if (end == -1)
-        {
-            error_msg = "No end delimiter found for orientation section";
-            return {false, JobStatus::UNKNOWN};
-        }
-
-        int num_atoms = end - start - 5;
-        if (num_atoms <= 0)
-        {
-            error_msg = "Invalid number of atoms";
-            return {false, JobStatus::UNKNOWN};
-        }
-
-        // Generate output filename
-        std::string xyz_file = generate_xyz_filename(log_file, conflicting_base_names);
-
-        // Write XYZ file
-        std::ofstream out(xyz_file);
-        if (!out.is_open())
-        {
-            error_msg = "Failed to open output file: " + xyz_file;
-            return {false, JobStatus::UNKNOWN};
-        }
-
-        out << num_atoms << std::endl;
-        out << std::filesystem::path(log_file).stem().string() << std::endl;
-
-        // Parse and write each atom line
-        for (int l = start + 5; l < end; ++l)
-        {
-            std::istringstream ss(lines[l]);
-            int                center, atomic_num, type;
-            double             x, y, z;
-            if (!(ss >> center >> atomic_num >> type >> x >> y >> z))
-            {
-                error_msg = "Failed to parse coordinate line: " + lines[l];
-                out.close();
-                std::filesystem::remove(xyz_file);  // Cleanup partial file
+                error_msg = "Interrupted by shutdown signal";
                 return {false, JobStatus::UNKNOWN};
             }
 
-            std::string symbol = get_atomic_symbol(atomic_num);
+            const std::streamoff chunk_start =
+                std::max<std::streamoff>(0, chunk_end - static_cast<std::streamoff>(BACKWARD_CHUNK_BYTES));
+            const std::streamoff window_end =
+                std::min<std::streamoff>(file_size, chunk_end + static_cast<std::streamoff>(CHUNK_OVERLAP_BYTES));
+            const auto read_len = static_cast<size_t>(window_end - chunk_start);
 
-            out << std::left << std::setw(10) << symbol << std::right << std::setw(20) << std::fixed
-                << std::setprecision(10) << x << std::setw(20) << std::fixed << std::setprecision(10) << y
-                << std::setw(20) << std::fixed << std::setprecision(10) << z << std::endl;
-        }
-
-        out.close();
-
-        // Determine job status (read last 10 lines)
-        std::string              tail_content = Utils::read_file_unified(log_file, FileReadMode::TAIL, 10);
-        std::vector<std::string> last_lines;
-        std::istringstream       last_iss(tail_content);
-        std::string              last_line;
-        while (std::getline(last_iss, last_line))
-        {
-            last_lines.push_back(last_line);
-        }
-
-        JobStatus status = JobStatus::RUNNING;  // Default UNDONE
-
-        bool is_completed = false;
-        for (const auto& l : last_lines)
-        {
-            if (l.find("Normal termination of Gaussian") != std::string::npos)
+            file.clear();
+            file.seekg(chunk_start, std::ios::beg);
+            file.read(chunk_buf.data(), static_cast<std::streamsize>(read_len));
+            const auto got = static_cast<size_t>(file.gcount());
+            if (got == 0)
             {
-                is_completed = true;
                 break;
+            }
+
+            const std::string_view window(chunk_buf.data(), got);
+            size_t                 search_end = window.size();
+
+            while (true)
+            {
+                const size_t pos_std = window.rfind("Standard orientation:", search_end);
+                const size_t pos_inp = window.rfind("Input orientation:", search_end);
+
+                size_t found_pos = std::string_view::npos;
+                if (pos_std != std::string_view::npos && pos_inp != std::string_view::npos)
+                {
+                    found_pos = std::max(pos_std, pos_inp);
+                }
+                else if (pos_std != std::string_view::npos)
+                {
+                    found_pos = pos_std;
+                }
+                else
+                {
+                    found_pos = pos_inp;
+                }
+
+                if (found_pos == std::string_view::npos)
+                {
+                    break;
+                }
+
+                const std::streamoff header_abs_offset = chunk_start + static_cast<std::streamoff>(found_pos);
+                if (try_parse_orientation_at(file, header_abs_offset, atoms, last_parse_err))
+                {
+                    found_complete = true;
+                    break;
+                }
+
+                if (found_pos == 0)
+                {
+                    break;
+                }
+                search_end = found_pos - 1;
+            }
+
+            chunk_end = chunk_start;
+        }
+
+        file.close();
+
+        if (!found_complete || atoms.empty())
+        {
+            error_msg = last_parse_err;
+            return {false, JobStatus::UNKNOWN};
+        }
+
+        // 3. Ensure target status directory exists (created lazily once per status)
+        const std::string& target_dir = (status == JobStatus::COMPLETED) ? final_dir : running_dir;
+        {
+            std::lock_guard<std::mutex> lock(dir_mutex);
+            bool&                       created = (status == JobStatus::COMPLETED) ? final_dir_created : running_dir_created;
+            if (!created)
+            {
+                if (!create_target_directory(target_dir))
+                {
+                    error_msg = "Failed to create target directory: " + target_dir;
+                    return {false, JobStatus::UNKNOWN};
+                }
+                created = true;
             }
         }
 
-        if (is_completed)
+        // 4. Format XYZ in memory and write directly to destination in a single buffered write
+        const std::string           xyz_name = generate_xyz_filename(log_file, conflicting_base_names);
+        const std::filesystem::path dest_path = std::filesystem::path(target_dir) / xyz_name;
+
+        std::string out_buf;
+        out_buf.reserve(atoms.size() * 74 + 64);
+        out_buf += std::to_string(atoms.size());
+        out_buf.push_back('\n');
+        out_buf += std::filesystem::path(log_file).stem().string();
+        out_buf.push_back('\n');
+
+        char line_buf[128];
+        for (const auto& atom : atoms)
         {
-            status = JobStatus::COMPLETED;
+            const std::string symbol = get_atomic_symbol(atom.atomic_num);
+            const int         len    = std::snprintf(line_buf,
+                                              sizeof(line_buf),
+                                              "%-10s%20.10f%20.10f%20.10f\n",
+                                              symbol.c_str(),
+                                              atom.x,
+                                              atom.y,
+                                              atom.z);
+            if (len > 0)
+            {
+                out_buf.append(line_buf, static_cast<size_t>(len));
+            }
         }
-        else
+
+        std::ofstream out(dest_path, std::ios::binary);
+        if (!out.is_open())
         {
-            status = JobStatus::RUNNING;  // or ERROR, but grouped as UNDONE
+            error_msg = "Failed to open output file: " + dest_path.string();
+            return {false, JobStatus::UNKNOWN};
+        }
+        out.write(out_buf.data(), static_cast<std::streamsize>(out_buf.size()));
+        if (!out.good())
+        {
+            error_msg = "Failed to write output file: " + dest_path.string();
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(dest_path, ec);
+            return {false, JobStatus::UNKNOWN};
         }
 
         return {true, status};
@@ -324,7 +635,7 @@ std::string CoordExtractor::get_atomic_symbol(int atomic_num)
     {
         return symbols[atomic_num];
     }
-    return "X";  // Unknown
+    return "X";
 }
 
 std::string CoordExtractor::generate_xyz_filename(const std::string&                     log_file,
@@ -334,17 +645,11 @@ std::string CoordExtractor::generate_xyz_filename(const std::string&            
     std::string           stem      = path.stem().string();
     std::string           extension = path.extension().string();
 
-    // Check if this base name has conflicts
     if (conflicting_base_names.find(stem) != conflicting_base_names.end())
     {
-        // Include extension for conflicting base names
         return stem + extension + ".xyz";
     }
-    else
-    {
-        // Use simple naming for unique base names
-        return stem + ".xyz";
-    }
+    return stem + ".xyz";
 }
 
 bool CoordExtractor::move_xyz_file(const std::string& xyz_file, JobStatus status, std::string& error_msg)

@@ -71,6 +71,11 @@ private:
      */
     std::pair<bool, JobStatus> extract_from_file(const std::string&                     log_file,
                                                  const std::unordered_set<std::string>& conflicting_base_names,
+                                                 const std::string&                     final_dir,
+                                                 const std::string&                     running_dir,
+                                                 std::mutex&                            dir_mutex,
+                                                 bool&                                  final_dir_created,
+                                                 bool&                                  running_dir_created,
                                                  std::string&                           error_msg);
 
     /**
