@@ -680,8 +680,10 @@ void CreateInputCommand::parse_args(int argc, char* argv[], int& i, CommandConte
             ci_extra_keywords =
                 Utils::parseExtraKeywords(parser.getString("route_extra_keywords", ci_extra_keywords));
             std::string extra_options_value = parser.getString("extra_options", "DEFAULT_VALUE");
+#ifdef DEBUG_BUILD
             std::cout << "DEBUG: extra_options loaded: '" << extra_options_value
                       << "' (length: " << extra_options_value.length() << ")" << std::endl;
+#endif
             if (extra_options_value != "DEFAULT_VALUE")
             {
                 ci_extra_keyword_section = extra_options_value;
