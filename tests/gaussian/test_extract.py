@@ -66,6 +66,15 @@ class ExtractCommandTests(unittest.TestCase):
             self.assertIn(expected_file, by_name)
             self.assertEqual(by_name[expected_file]["Status"], "DONE")
 
+    def test_default_no_args_runs_extract(self):
+        work = self.work / "gau_default"
+        shutil.copytree(FIXTURES, work, ignore=shutil.ignore_patterns("*.py", "*.results", "*.csv"))
+
+        res = self.run_cck(work)
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("Running default EXTRACT command", res.stdout)
+        self.assertTrue((work / "gau_default.results").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

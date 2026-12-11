@@ -17,11 +17,29 @@
 struct CommandContext;
 
 /**
- * @brief Interactive command loop for Windows double-click usage
+ * @brief Detect whether the process owns a standalone console window (Windows double-click)
  *
- * This function provides an interactive shell where users can enter commands
- * after the initial EXTRACT operation. It reads commands from stdin and
- * processes them using the existing command parsing system.
+ * On Windows, returns true when this process is the sole process attached to its
+ * console (i.e. launched by double-clicking the executable in File Explorer rather
+ * than from an existing terminal such as PowerShell, Command Prompt, Windows Terminal,
+ * or Git Bash). Always returns false on non-Windows platforms.
+ *
+ * @return true if running in a standalone console window, false otherwise
+ */
+bool is_standalone_console();
+
+/**
+ * @brief Print the welcome banner shown when entering interactive mode
+ */
+void print_interactive_welcome();
+
+/**
+ * @brief Interactive command loop for ComChemKit interactive mode
+ *
+ * This function provides an interactive shell where users can enter ComChemKit
+ * commands as well as common shell/directory commands. It reads commands from
+ * stdin (with TAB completion on Windows) and processes them using the existing
+ * command parsing system.
  *
  * @return Exit code when the interactive loop terminates
  */
