@@ -13,9 +13,12 @@
 
 #include "thermo/loadfile.h"
 #include "thermo/chemsys.h"
+#include "utilities/file_io.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -24,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 
@@ -386,35 +390,276 @@ void LoadFile::loadotm(SystemData& sys)
 
 void LoadFile::loadgau(SystemData& sys)
 {
-    // Read entire file into memory for fast seeking
-    std::ifstream rawfile(sys.inputfile, std::ios::binary);
-    if (!rawfile.is_open())
-    {
-        throw std::runtime_error("Cannot open input file: " + sys.inputfile);
-    }
-    std::string filecontents((std::istreambuf_iterator<char>(rawfile)), std::istreambuf_iterator<char>());
-    rawfile.close();
-    std::istringstream file(filecontents);
-
-    // Load energy
-    if (loclabel(file, "Sum of electronic and zero-point Energies=", 0))
-    {
-        double tmp1 = readaftersign(file, "=");
-        file.clear();
-        file.seekg(0);
-        if (loclabel(file, "Zero-point correction=", 0))
+    auto ltrim_sv = [](std::string_view sv) noexcept -> std::string_view {
+        size_t i = 0;
+        while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t'))
         {
-            double tmp2 = readaftersign(file, "=");
-            sys.E       = tmp1 - tmp2;
+            ++i;
         }
+        return sv.substr(i);
+    };
+
+    auto starts_with_sv = [](std::string_view sv, std::string_view prefix) noexcept -> bool {
+        return sv.size() >= prefix.size() && std::memcmp(sv.data(), prefix.data(), prefix.size()) == 0;
+    };
+
+    auto parse_double_after_eq = [](std::string_view sv, double& out) noexcept -> bool {
+        const size_t eq = sv.find('=');
+        if (eq == std::string_view::npos)
+        {
+            return false;
+        }
+        std::string_view rest = sv.substr(eq + 1);
+        char             buf[128];
+        const size_t     n = std::min(rest.size(), sizeof(buf) - 1);
+        std::memcpy(buf, rest.data(), n);
+        buf[n]      = '\0';
+        char* end   = nullptr;
+        const double val = std::strtod(buf, &end);
+        if (end == buf)
+        {
+            return false;
+        }
+        out = val;
+        return true;
+    };
+
+    enum class OrientState
+    {
+        NONE,
+        SKIP_HEADER,
+        READ_ATOMS
+    };
+
+    bool   found_ezpe = false;
+    bool   found_zpe  = false;
+    double ezpe_val   = 0.0;
+    double zpe_val    = 0.0;
+
+    bool found_mult = false;
+    int  spin_mult  = 1;
+
+    OrientState       orient_state     = OrientState::NONE;
+    int               orient_skip_left = 0;
+    bool              orient_is_input  = false;
+    bool              has_input_orient = false;
+    std::vector<Atom> current_atoms;
+    std::vector<Atom> last_input_orient;
+    std::vector<Atom> last_standard_orient;
+
+    std::vector<double> file_masses;
+    std::vector<double> wavenums;
+    bool                freq_done = false;
+    const bool          want_file_masses = (sys.massmod == 3);
+
+    Utils::stream_lines_forward(sys.inputfile, [&](std::string_view line) {
+        if (orient_state == OrientState::SKIP_HEADER)
+        {
+            if (--orient_skip_left == 0)
+            {
+                orient_state = OrientState::READ_ATOMS;
+            }
+            return;
+        }
+
+        if (orient_state == OrientState::READ_ATOMS)
+        {
+            if (line.find("----") != std::string_view::npos)
+            {
+                if (!current_atoms.empty())
+                {
+                    if (orient_is_input)
+                    {
+                        last_input_orient.swap(current_atoms);
+                    }
+                    else
+                    {
+                        last_standard_orient.swap(current_atoms);
+                    }
+                }
+                orient_state = OrientState::NONE;
+                return;
+            }
+
+            if (line.size() < 256)
+            {
+                char buf[256];
+                std::memcpy(buf, line.data(), line.size());
+                buf[line.size()] = '\0';
+                char*      p     = buf;
+                char*      end   = nullptr;
+                const long c1    = std::strtol(p, &end, 10);
+                if (end == p)
+                    return;
+                p                = end;
+                const long z_num = std::strtol(p, &end, 10);
+                if (end == p)
+                    return;
+                p             = end;
+                const long c2 = std::strtol(p, &end, 10);
+                if (end == p)
+                    return;
+                p              = end;
+                const double x = std::strtod(p, &end);
+                if (end == p)
+                    return;
+                p              = end;
+                const double y = std::strtod(p, &end);
+                if (end == p)
+                    return;
+                p              = end;
+                const double z = std::strtod(p, &end);
+                if (end == p)
+                    return;
+                (void)c1;
+                (void)c2;
+
+                Atom atom;
+                atom.index = static_cast<int>(z_num);
+                atom.x     = x;
+                atom.y     = y;
+                atom.z     = z;
+                current_atoms.push_back(atom);
+            }
+            return;
+        }
+
+        const std::string_view t = ltrim_sv(line);
+        if (t.empty())
+        {
+            return;
+        }
+
+        switch (t.front())
+        {
+            case 'I':
+                if (starts_with_sv(t, "Input orientation:"))
+                {
+                    has_input_orient = true;
+                    orient_is_input  = true;
+                    orient_state     = OrientState::SKIP_HEADER;
+                    orient_skip_left = 4;
+                    current_atoms.clear();
+                }
+                break;
+
+            case 'S':
+                if (!has_input_orient && starts_with_sv(t, "Standard orientation:"))
+                {
+                    orient_is_input  = false;
+                    orient_state     = OrientState::SKIP_HEADER;
+                    orient_skip_left = 4;
+                    current_atoms.clear();
+                }
+                else if (!found_ezpe && starts_with_sv(t, "Sum of electronic and zero-point Energies="))
+                {
+                    if (parse_double_after_eq(t, ezpe_val))
+                    {
+                        found_ezpe = true;
+                    }
+                }
+                break;
+
+            case 'Z':
+                if (!found_zpe && starts_with_sv(t, "Zero-point correction="))
+                {
+                    if (parse_double_after_eq(t, zpe_val))
+                    {
+                        found_zpe = true;
+                    }
+                }
+                break;
+
+            case 'C':
+            case 'M':
+                if (!found_mult)
+                {
+                    const size_t mp = t.find("Multiplicity =");
+                    if (mp != std::string_view::npos)
+                    {
+                        double mv = 0.0;
+                        if (parse_double_after_eq(t.substr(mp), mv))
+                        {
+                            spin_mult  = static_cast<int>(mv);
+                            found_mult = true;
+                        }
+                    }
+                }
+                break;
+
+            case 'A':
+                if (want_file_masses && t.find("has atomic number") != std::string_view::npos)
+                {
+                    // Last whitespace-separated token is the atomic mass
+                    size_t end_pos = t.size();
+                    while (end_pos > 0 && (t[end_pos - 1] == ' ' || t[end_pos - 1] == '\t'))
+                    {
+                        --end_pos;
+                    }
+                    size_t start_pos = end_pos;
+                    while (start_pos > 0 && t[start_pos - 1] != ' ' && t[start_pos - 1] != '\t')
+                    {
+                        --start_pos;
+                    }
+                    if (end_pos > start_pos && (end_pos - start_pos) < 64)
+                    {
+                        char buf[64];
+                        std::memcpy(buf, t.data() + start_pos, end_pos - start_pos);
+                        buf[end_pos - start_pos] = '\0';
+                        char*        endptr      = nullptr;
+                        const double m           = std::strtod(buf, &endptr);
+                        if (endptr != buf)
+                        {
+                            file_masses.push_back(m);
+                        }
+                    }
+                }
+                break;
+
+            case 'F':
+                if (!freq_done && starts_with_sv(t, "Frequencies -- "))
+                {
+                    const std::string_view rest = t.substr(15);
+                    char                   buf[256];
+                    const size_t           n = std::min(rest.size(), sizeof(buf) - 1);
+                    std::memcpy(buf, rest.data(), n);
+                    buf[n]               = '\0';
+                    const char* p        = buf;
+                    int         on_line  = 0;
+                    while (*p != '\0' && on_line < 3)
+                    {
+                        char*        endptr = nullptr;
+                        const double f      = std::strtod(p, &endptr);
+                        if (endptr == p)
+                        {
+                            break;
+                        }
+                        wavenums.push_back(f);
+                        ++on_line;
+                        p = endptr;
+                    }
+                    if (on_line < 3)
+                    {
+                        freq_done = true;
+                    }
+                }
+                break;
+
+            default:
+                break;
+        }
+    });
+
+    // Apply electronic energy (E_0 - ZPE)
+    if (found_ezpe && found_zpe)
+    {
+        sys.E = ezpe_val - zpe_val;
     }
 
-    // Load multiplicity
-    file.clear();
-    file.seekg(0);
-    if (loclabel(file, "Multiplicity =", 0))
+    // Apply spin multiplicity
+    if (found_mult)
     {
-        sys.spinmult = readaftersign_int(file, "=");
+        sys.spinmult = spin_mult;
     }
     else
     {
@@ -422,55 +667,41 @@ void LoadFile::loadgau(SystemData& sys)
         std::cout << "Note: \"Multiplicity =\" cannot be found, set spin multiplicity to 1" << '\n';
     }
 
-    // Load geometry
-    loadGaugeom(file, sys);
+    // Apply geometry (prefer last Input orientation; fallback to last Standard orientation)
+    if (!last_input_orient.empty())
+    {
+        sys.a       = std::move(last_input_orient);
+        sys.ncenter = static_cast<int>(sys.a.size());
+    }
+    else if (!last_standard_orient.empty())
+    {
+        sys.a       = std::move(last_standard_orient);
+        sys.ncenter = static_cast<int>(sys.a.size());
+    }
+    else
+    {
+        throw std::runtime_error("Failed to load geometry from file: " + sys.inputfile);
+    }
 
-    // Set mass
+    // Apply atomic masses
     if (sys.massmod == 1 || sys.massmod == 2)
     {
         setatmmass(sys);
     }
     else if (sys.massmod == 3)
     {
-        file.clear();
-        file.seekg(0);
-        if (loclabel(file, "has atomic number", 0))
+        if (static_cast<int>(file_masses.size()) >= sys.ncenter)
         {
-            std::string line;
-            int         atom_count = 0;
-            while (std::getline(file, line) && atom_count < sys.ncenter)
+            for (int i = 0; i < sys.ncenter; ++i)
             {
-                if (line.find("has atomic number") != std::string::npos)
-                {
-                    // Split line by spaces, take the last token as mass
-                    std::istringstream       iss(line);
-                    std::vector<std::string> tokens;
-                    std::string              token;
-                    while (iss >> token)
-                    {
-                        tokens.push_back(token);
-                    }
-                    if (!tokens.empty())
-                    {
-                        try
-                        {
-                            double mass            = std::stod(tokens.back());
-                            sys.a[atom_count].mass = mass;
-                            atom_count++;
-                        }
-                        catch (const std::invalid_argument&)
-                        {
-                            // Skip lines that don't have a valid mass at the end
-                        }
-                    }
-                }
+                sys.a[i].mass = file_masses[i];
             }
-            if (atom_count != sys.ncenter)
-            {
-                std::cerr << "Warning: Found " << atom_count << " mass entries, expected " << sys.ncenter
-                          << ". Using default masses.\n";
-                setatmmass(sys);
-            }
+        }
+        else if (!file_masses.empty())
+        {
+            std::cerr << "Warning: Found " << file_masses.size() << " mass entries, expected " << sys.ncenter
+                      << ". Using default masses.\n";
+            setatmmass(sys);
         }
         else
         {
@@ -486,8 +717,10 @@ void LoadFile::loadgau(SystemData& sys)
         }
     }
 
-    // Load frequencies
-    loadGaufreq(file, sys);
+    // Apply harmonic frequencies
+    sys.nfreq   = static_cast<int>(wavenums.size());
+    sys.wavenum = std::move(wavenums);
+    sys.freq.resize(sys.nfreq);
 }
 
 

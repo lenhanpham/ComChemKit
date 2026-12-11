@@ -1,0 +1,15 @@
+                                                             
+*************************************************************
+* ComChemKit v0.1.8 developed by Le Nhan Pham               *
+* https://github.com/lenhanpham/ComChemKit                  *
+*************************************************************
+                                                             
+User-specified temperature: 300.000 K
+The concentration for phase correction: 1.000 M or 1000.000 mol/m3
+Last Gibbs free correction for phase changing from 1 atm to 1.000 M: 0.003043 au
+Low-frequency vibrational treatment: grimme
+Quasi-RRHO crossover frequency (ravib): 100.0 cm-1
+Output                            G kJ/mol          G a.u            G eV       LowFQ  Status  PhCorr
+-----------------------    ---------------   ------------   -------------   ---------   -----   -----
+mono-bd-step1-2p4-2.log    -6329580.410965   -2410.809343   -65601.489246   -174.8247    DONE     YES
+mono-bd-step1-3.log        -6329579.086888   -2410.808838   -65601.475523   -173.8103    DONE     YES
