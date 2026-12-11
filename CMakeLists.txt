@@ -53,6 +53,7 @@ option(ENABLE_EXTRA_WARNINGS "Enable extra compiler warnings" OFF)
 option(ENABLE_ASAN "Enable Address Sanitizer" OFF)
 option(BUILD_FOR_CLUSTER "Build with cluster-specific optimizations" OFF)
 option(STATIC_LIBSTDCXX "Link libstdc++ statically (avoids 'GLIBCXX_X.Y.Z not found' on older run nodes)" OFF)
+option(BUILD_TESTING "Build unit tests and register CTest targets" ON)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -275,13 +276,39 @@ if(ZLIB_FOUND)
     target_compile_definitions(cck PRIVATE RMSD_HAVE_ZLIB)
 endif()
 
-# Link stdc++fs for non-MSVC compilers if needed for std::filesystem
-# Note: stdc++fs is not needed for GCC 9+ and Clang 9+ as std::filesystem is in libstdc++
+# Detect whether std::filesystem requires linking an extra library (e.g. -lstdc++fs
+# when GCC < 9, or when Intel icpx/icpc or Clang links against a host GCC 8 libstdc++).
+set(CCK_FILESYSTEM_LIBS "")
 if(NOT MSVC)
-    # Only link stdc++fs for older compilers that need it
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.0")
-        target_link_libraries(cck PRIVATE stdc++fs)
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    set(_CCK_FS_TEST_SRC "
+        #include <filesystem>
+        int main() {
+            auto p = std::filesystem::current_path();
+            return std::filesystem::exists(p) ? 0 : 1;
+        }
+    ")
+    cmake_push_check_state(RESET)
+    check_cxx_source_compiles("${_CCK_FS_TEST_SRC}" CCK_STD_FILESYSTEM_DIRECT)
+    if(NOT CCK_STD_FILESYSTEM_DIRECT)
+        set(CMAKE_REQUIRED_LIBRARIES stdc++fs)
+        check_cxx_source_compiles("${_CCK_FS_TEST_SRC}" CCK_STD_FILESYSTEM_STDCXXFS)
+        if(CCK_STD_FILESYSTEM_STDCXXFS)
+            set(CCK_FILESYSTEM_LIBS stdc++fs)
+        else()
+            set(CMAKE_REQUIRED_LIBRARIES c++fs)
+            check_cxx_source_compiles("${_CCK_FS_TEST_SRC}" CCK_STD_FILESYSTEM_CXXFS)
+            if(CCK_STD_FILESYSTEM_CXXFS)
+                set(CCK_FILESYSTEM_LIBS c++fs)
+            endif()
+        endif()
     endif()
+    cmake_pop_check_state()
+    unset(_CCK_FS_TEST_SRC)
+endif()
+if(CCK_FILESYSTEM_LIBS)
+    target_link_libraries(cck PRIVATE ${CCK_FILESYSTEM_LIBS})
 endif()
 
 if(WIN32)
@@ -331,54 +358,83 @@ install(FILES
 )
 
 # Testing configuration
-enable_testing()
+if(BUILD_TESTING)
+    enable_testing()
 
-# Native C++ unit tests for utilities/file_io
-add_executable(test_file_io
-    tests/utilities/test_file_io.cpp
-    src/utilities/file_io.cpp
-)
-target_include_directories(test_file_io PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-if(ENABLE_ASAN AND NOT MSVC)
-    target_compile_options(test_file_io PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-    target_link_options(test_file_io PRIVATE -fsanitize=address)
-endif()
-add_test(NAME file_io COMMAND test_file_io)
+    # Native C++ unit tests for utilities/file_io
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/utilities/test_file_io.cpp")
+        add_executable(test_file_io
+            tests/utilities/test_file_io.cpp
+            src/utilities/file_io.cpp
+        )
+        target_include_directories(test_file_io PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(CCK_FILESYSTEM_LIBS)
+            target_link_libraries(test_file_io PRIVATE ${CCK_FILESYSTEM_LIBS})
+        endif()
+        if(ENABLE_ASAN AND NOT MSVC)
+            target_compile_options(test_file_io PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+            target_link_options(test_file_io PRIVATE -fsanitize=address)
+        endif()
+        add_test(NAME file_io COMMAND test_file_io)
+    else()
+        message(STATUS "Skipping test_file_io: tests/utilities/test_file_io.cpp not found")
+    endif()
 
-# Native C++ unit tests for core runtime layer
-add_executable(test_core
-    tests/core/test_core.cpp
-    src/core/signal_handler.cpp
-    src/core/job_scheduler.cpp
-    src/core/resource_manager.cpp
-    src/core/file_discovery.cpp
-)
-target_include_directories(test_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-if(ENABLE_ASAN AND NOT MSVC)
-    target_compile_options(test_core PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-    target_link_options(test_core PRIVATE -fsanitize=address)
-endif()
-add_test(NAME core COMMAND test_core)
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-    add_test(NAME marcus_report
-        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
-                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/marcus/test_report.py)
-    add_test(NAME marcus_auto
-        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
-                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/marcus/test_auto.py)
-    add_test(NAME high_level
-        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
-                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/high_level/test_high_level.py)
-    add_test(NAME extract_xyz
-        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
-                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/extract-xyz/test_xyz.py)
-    add_test(NAME extract
-        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
-                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gaussian/test_extract.py)
-    add_test(NAME job_checker
-        COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
-                ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/job_checker/test_checker.py)
+    # Native C++ unit tests for core runtime layer
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/test_core.cpp")
+        add_executable(test_core
+            tests/core/test_core.cpp
+            src/core/signal_handler.cpp
+            src/core/job_scheduler.cpp
+            src/core/resource_manager.cpp
+            src/core/file_discovery.cpp
+        )
+        target_include_directories(test_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        if(CCK_FILESYSTEM_LIBS)
+            target_link_libraries(test_core PRIVATE ${CCK_FILESYSTEM_LIBS})
+        endif()
+        if(ENABLE_ASAN AND NOT MSVC)
+            target_compile_options(test_core PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+            target_link_options(test_core PRIVATE -fsanitize=address)
+        endif()
+        add_test(NAME core COMMAND test_core)
+    else()
+        message(STATUS "Skipping test_core: tests/core/test_core.cpp not found")
+    endif()
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/marcus/test_report.py")
+            add_test(NAME marcus_report
+                COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/marcus/test_report.py)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/marcus/test_auto.py")
+            add_test(NAME marcus_auto
+                COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/marcus/test_auto.py)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/high_level/test_high_level.py")
+            add_test(NAME high_level
+                COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/high_level/test_high_level.py)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/extract-xyz/test_xyz.py")
+            add_test(NAME extract_xyz
+                COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/extract-xyz/test_xyz.py)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/gaussian/test_extract.py")
+            add_test(NAME extract
+                COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gaussian/test_extract.py)
+        endif()
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/job_checker/test_checker.py")
+            add_test(NAME job_checker
+                COMMAND ${CMAKE_COMMAND} -E env "CCK_BINARY=$<TARGET_FILE:cck>"
+                        ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/job_checker/test_checker.py)
+        endif()
+    endif()
 endif()
 
 # Print configuration summary
@@ -397,4 +453,5 @@ message(STATUS "  Extra warnings: ${ENABLE_EXTRA_WARNINGS}")
 message(STATUS "  ASAN enabled:   ${ENABLE_ASAN}")
 message(STATUS "  Cluster build:  ${BUILD_FOR_CLUSTER}")
 message(STATUS "  Static libstdc++: ${STATIC_LIBSTDCXX}")
+message(STATUS "  Build tests:    ${BUILD_TESTING}")
 message(STATUS "")
