@@ -213,32 +213,42 @@ void symm_check(int natoms, double delta, const std::vector<int>& nat,
     nc = 0;
     delta3 = 0.0;
 
-    int local_nc = 0;
-    double local_delta3 = 0.0;
-#ifdef _OPENMP
-    #pragma omp parallel for reduction(+:local_nc) reduction(max:local_delta3) schedule(static) if(natoms > 50)
-#endif
+    const double delta_sq = delta * delta;
+    const double* cx = coord[0].data();
+    const double* cy = coord[1].data();
+    const double* cz = coord[2].data();
+    const double* tx = cord[0].data();
+    const double* ty = cord[1].data();
+    const double* tz = cord[2].data();
+
+    double max_d2 = 0.0;
     for (int i = 0; i < natoms; ++i) {
+        const int    ni = nat[i];
+        const double xi = cx[i];
+        const double yi = cy[i];
+        const double zi = cz[i];
+        bool         matched = false;
         for (int j = 0; j < natoms; ++j) {
-            if (nat[i] != nat[j]) continue;
-
-            std::array<double, 3> diff = {
-                coord[0][i] - cord[0][j],
-                coord[1][i] - cord[1][j],
-                coord[2][i] - cord[2][j]
-            };
-
-            double vn = std::sqrt(symm_dot(diff.data(), diff.data(), 3));
-            if (vn <= delta) {
-                local_nc++;
-                ntrans[i] = j; // Safe: each thread has unique i with static scheduling
-                if (vn > local_delta3) local_delta3 = vn;
+            if (ni != nat[j]) continue;
+            const double dx = xi - tx[j];
+            const double dy = yi - ty[j];
+            const double dz = zi - tz[j];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= delta_sq) {
+                ntrans[i] = j;
+                if (d2 > max_d2) max_d2 = d2;
+                matched = true;
                 break;
             }
         }
+        if (!matched) {
+            nc = 0;
+            delta3 = 0.0;
+            return;
+        }
     }
-    nc = local_nc;
-    delta3 = local_delta3;
+    nc = natoms;
+    delta3 = std::sqrt(max_d2);
 }
 
 // Capacity helpers for dynamically growing symmetry tables.
@@ -406,125 +416,220 @@ auto symm_igcd(int a, int b) -> int {
 void symm_inversion(int natoms, const std::vector<int>& nat,
                    const std::vector<std::vector<double>>& coord,
                    double delta, int& nc, std::vector<int>& ntrans, double delta3) {
-    std::vector<std::vector<double>> cord(3, std::vector<double>(natoms));
+    const double  delta_sq = delta * delta;
+    const double* cx       = coord[0].data();
+    const double* cy       = coord[1].data();
+    const double* cz       = coord[2].data();
 
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < natoms; j++) {
-            cord[i][j] = -coord[i][j];
+    double max_d2 = 0.0;
+    for (int i = 0; i < natoms; ++i) {
+        const int    ni = nat[i];
+        const double tx = -cx[i];
+        const double ty = -cy[i];
+        const double tz = -cz[i];
+        bool         matched = false;
+        for (int j = 0; j < natoms; ++j) {
+            if (ni != nat[j]) continue;
+            const double dx = tx - cx[j];
+            const double dy = ty - cy[j];
+            const double dz = tz - cz[j];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= delta_sq) {
+                ntrans[i] = j;
+                if (d2 > max_d2) max_d2 = d2;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            nc = 0;
+            for (int k = 0; k < natoms; k++) {
+                ntrans[k] = k + 1;
+            }
+            return;
         }
     }
-
-    symm_check(natoms, delta, nat, coord, cord, nc, ntrans, delta3);
-
-    if (nc != natoms) {
-        for (int i = 0; i < natoms; i++) {
-            ntrans[i] = i + 1; // Fortran uses 1-based indexing
-        }
-    }
+    nc = natoms;
+    (void)delta3;
 }
 
 /**
- * Performs a rotation around axis v1
+ * Performs a rotation around axis v1 (on-the-fly inverse check with early exit, zero heap alloc)
  */
 void symm_rotate(int natoms, const std::vector<int>& nat,
                 const std::vector<std::vector<double>>& coord,
                 const std::array<double, 3>& v1, double sina, double cosa,
                 double delta, int& nc, std::vector<int>& ntrans, double& delta3) {
-    std::vector<std::vector<double>> cord(3, std::vector<double>(natoms));
+    const double  delta_sq    = delta * delta;
+    const double  one_m_cosa  = 1.0 - cosa;
+    const double  vx          = v1[0];
+    const double  vy          = v1[1];
+    const double  vz          = v1[2];
+    const double* cx          = coord[0].data();
+    const double* cy          = coord[1].data();
+    const double* cz          = coord[2].data();
 
-#ifdef _OPENMP
-#pragma omp parallel for if(natoms > 50)
-#endif
-    for (int j = 0; j < natoms; j++) {
-        std::array<double, 3> lp0, lv2, lv3, lp;
-        lp0[0] = coord[0][j];
-        lp0[1] = coord[1][j];
-        lp0[2] = coord[2][j];
+    double max_d2 = 0.0;
+    for (int i = 0; i < natoms; ++i) {
+        const int    ni = nat[i];
+        const double px = cx[i];
+        const double py = cy[i];
+        const double pz = cz[i];
 
-        symm_crossp(v1, lp0, lv2);
-        symm_crossp(v1, lv2, lv3);
+        // Inverse rotation R(-alpha) applied to coord[i] so ||R(-a) x_i - x_j|| == ||x_i - R(a) x_j||
+        const double v2x = vy * pz - vz * py;
+        const double v2y = vz * px - vx * pz;
+        const double v2z = vx * py - vy * px;
 
-        lp[0] = lp0[0] + sina * lv2[0] + (1.0 - cosa) * lv3[0];
-        lp[1] = lp0[1] + sina * lv2[1] + (1.0 - cosa) * lv3[1];
-        lp[2] = lp0[2] + sina * lv2[2] + (1.0 - cosa) * lv3[2];
+        const double v3x = vy * v2z - vz * v2y;
+        const double v3y = vz * v2x - vx * v2z;
+        const double v3z = vx * v2y - vy * v2x;
 
-        cord[0][j] = lp[0];
-        cord[1][j] = lp[1];
-        cord[2][j] = lp[2];
+        const double tx = px - sina * v2x + one_m_cosa * v3x;
+        const double ty = py - sina * v2y + one_m_cosa * v3y;
+        const double tz = pz - sina * v2z + one_m_cosa * v3z;
+
+        bool matched = false;
+        for (int j = 0; j < natoms; ++j) {
+            if (ni != nat[j]) continue;
+            const double dx = tx - cx[j];
+            const double dy = ty - cy[j];
+            const double dz = tz - cz[j];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= delta_sq) {
+                ntrans[i] = j;
+                if (d2 > max_d2) max_d2 = d2;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            nc     = 0;
+            delta3 = 0.0;
+            return;
+        }
     }
-
-    symm_check(natoms, delta, nat, coord, cord, nc, ntrans, delta3);
+    nc     = natoms;
+    delta3 = std::sqrt(max_d2);
 }
 
 /**
- * Performs a reflection to the plane v
+ * Performs a reflection to the plane v (on-the-fly check with early exit, zero heap alloc)
  */
 void symm_reflect(int natoms, const std::vector<int>& nat,
                   const std::vector<std::vector<double>>& coord,
                   const std::array<double, 3>& v, const std::array<double, 3>& p0,
                   double delta, int& nc, std::vector<int>& ntrans, double& delta3) {
-    std::vector<std::vector<double>> cord(3, std::vector<double>(natoms));
+    const double  delta_sq = delta * delta;
+    const double  vx       = v[0];
+    const double  vy       = v[1];
+    const double  vz       = v[2];
+    const double  p0x      = p0[0];
+    const double  p0y      = p0[1];
+    const double  p0z      = p0[2];
+    const double* cx       = coord[0].data();
+    const double* cy       = coord[1].data();
+    const double* cz       = coord[2].data();
 
-#ifdef _OPENMP
-    #pragma omp parallel for if(natoms > 50)
-#endif
-    for (int i = 0; i < natoms; i++) {
-        std::array<double, 3> lp = {coord[0][i], coord[1][i], coord[2][i]};
-        std::array<double, 3> lp_minus_p0 = {lp[0] - p0[0], lp[1] - p0[1], lp[2] - p0[2]};
+    double max_d2 = 0.0;
+    for (int i = 0; i < natoms; ++i) {
+        const int    ni = nat[i];
+        const double px = cx[i];
+        const double py = cy[i];
+        const double pz = cz[i];
 
-        double vk = -symm_dot(v.data(), lp_minus_p0.data(), 3);
+        const double vk = -(vx * (px - p0x) + vy * (py - p0y) + vz * (pz - p0z));
+        const double tx = px + 2.0 * vk * vx;
+        const double ty = py + 2.0 * vk * vy;
+        const double tz = pz + 2.0 * vk * vz;
 
-        cord[0][i] = coord[0][i] + 2.0 * vk * v[0];
-        cord[1][i] = coord[1][i] + 2.0 * vk * v[1];
-        cord[2][i] = coord[2][i] + 2.0 * vk * v[2];
+        bool matched = false;
+        for (int j = 0; j < natoms; ++j) {
+            if (ni != nat[j]) continue;
+            const double dx = tx - cx[j];
+            const double dy = ty - cy[j];
+            const double dz = tz - cz[j];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= delta_sq) {
+                ntrans[i] = j;
+                if (d2 > max_d2) max_d2 = d2;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            nc     = 0;
+            delta3 = 0.0;
+            return;
+        }
     }
-
-    symm_check(natoms, delta, nat, coord, cord, nc, ntrans, delta3);
+    nc     = natoms;
+    delta3 = std::sqrt(max_d2);
 }
 
 /**
- * Improper rotation around axis v1
+ * Improper rotation around axis v1 (on-the-fly inverse check with early exit, zero heap alloc)
  */
 void symm_srotate(int natoms, const std::vector<int>& nat,
                   const std::vector<std::vector<double>>& coord,
                   const std::array<double, 3>& v1, double sina, double cosa,
                   double delta, int& nc, std::vector<int>& ntrans, double& delta3) {
-    std::vector<std::vector<double>> cord(3, std::vector<double>(natoms));
-    std::vector<std::vector<double>> cc(3, std::vector<double>(natoms));
-    std::array<double, 3> v2, v3, p0, p;
+    const double  delta_sq   = delta * delta;
+    const double  one_m_cosa = 1.0 - cosa;
+    const double  vx         = v1[0];
+    const double  vy         = v1[1];
+    const double  vz         = v1[2];
+    const double* cx         = coord[0].data();
+    const double* cy         = coord[1].data();
+    const double* cz         = coord[2].data();
 
-    // First step: perform rotation
-    for (int l = 0; l < natoms; l++) {
-        p0[0] = coord[0][l];
-        p0[1] = coord[1][l];
-        p0[2] = coord[2][l];
+    double max_d2 = 0.0;
+    for (int i = 0; i < natoms; ++i) {
+        const int    ni = nat[i];
+        const double px = cx[i];
+        const double py = cy[i];
+        const double pz = cz[i];
 
-        symm_crossp(v1, p0, v2);
-        symm_crossp(v1, v2, v3);
+        // Inverse improper rotation: R(-alpha) followed by reflection through plane perp to v1
+        const double v2x = vy * pz - vz * py;
+        const double v2y = vz * px - vx * pz;
+        const double v2z = vx * py - vy * px;
 
-        p[0] = p0[0] + sina * v2[0] + (1.0 - cosa) * v3[0];
-        p[1] = p0[1] + sina * v2[1] + (1.0 - cosa) * v3[1];
-        p[2] = p0[2] + sina * v2[2] + (1.0 - cosa) * v3[2];
+        const double v3x = vy * v2z - vz * v2y;
+        const double v3y = vz * v2x - vx * v2z;
+        const double v3z = vx * v2y - vy * v2x;
 
-        cord[0][l] = p[0];
-        cord[1][l] = p[1];
-        cord[2][l] = p[2];
+        const double rx = px - sina * v2x + one_m_cosa * v3x;
+        const double ry = py - sina * v2y + one_m_cosa * v3y;
+        const double rz = pz - sina * v2z + one_m_cosa * v3z;
+
+        const double vk = -(vx * rx + vy * ry + vz * rz);
+        const double tx = rx + 2.0 * vk * vx;
+        const double ty = ry + 2.0 * vk * vy;
+        const double tz = rz + 2.0 * vk * vz;
+
+        bool matched = false;
+        for (int j = 0; j < natoms; ++j) {
+            if (ni != nat[j]) continue;
+            const double dx = tx - cx[j];
+            const double dy = ty - cy[j];
+            const double dz = tz - cz[j];
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= delta_sq) {
+                ntrans[i] = j;
+                if (d2 > max_d2) max_d2 = d2;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            nc     = 0;
+            delta3 = 0.0;
+            return;
+        }
     }
-
-    // Second step: perform reflection through plane perpendicular to v1
-    for (int j = 0; j < natoms; j++) {
-        p0[0] = cord[0][j];
-        p0[1] = cord[1][j];
-        p0[2] = cord[2][j];
-
-        double vk = -symm_dot(v1.data(), p0.data(), 3);
-
-        cc[0][j] = cord[0][j] + 2.0 * vk * v1[0];
-        cc[1][j] = cord[1][j] + 2.0 * vk * v1[1];
-        cc[2][j] = cord[2][j] + 2.0 * vk * v1[2];
-    }
-
-    symm_check(natoms, delta, nat, coord, cc, nc, ntrans, delta3);
+    nc     = natoms;
+    delta3 = std::sqrt(max_d2);
 }
 
 
