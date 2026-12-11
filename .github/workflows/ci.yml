@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  build-matrix:
     name: Build & Test (${{ matrix.compiler }})
     runs-on: ubuntu-latest
     strategy:
@@ -111,3 +111,22 @@ jobs:
           src/core/file_discovery.cpp
           src/utilities/file_io.cpp
           src/extraction/qc_extractor.cpp
+
+  # Aggregator job matching the branch-protection required status check name "build-and-test"
+  build-and-test:
+    name: build-and-test
+    runs-on: ubuntu-latest
+    needs: [build-matrix, asan, static-analysis]
+    if: always()
+    steps:
+      - name: Verify all CI jobs succeeded
+        run: |
+          echo "build-matrix:    ${{ needs.build-matrix.result }}"
+          echo "asan:            ${{ needs.asan.result }}"
+          echo "static-analysis: ${{ needs.static-analysis.result }}"
+          if [ "${{ needs.build-matrix.result }}" != "success" ] || \
+             [ "${{ needs.asan.result }}" != "success" ] || \
+             [ "${{ needs.static-analysis.result }}" != "success" ]; then
+            echo "One or more CI jobs failed."
+            exit 1
+          fi
