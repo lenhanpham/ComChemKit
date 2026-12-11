@@ -86,6 +86,7 @@ enum class CommandType
 struct CommandContext
 {
     CommandType command;  ///< The command to execute
+    bool command_specified = false;  ///< True when argv contained an explicit command token
 
     // Common parameters for all commands
     bool                     quiet;              ///< Suppress non-essential output

@@ -351,6 +351,12 @@ int ExtractCommand::execute(const CommandContext& context)
         }
 
         std::cout << "=====================================\n\n";
+
+        // `cck --resource-info` is a report, not a request to run the implicit extract.
+        if (!context.command_specified && context.files.empty())
+        {
+            return 0;
+        }
     }
 
     try

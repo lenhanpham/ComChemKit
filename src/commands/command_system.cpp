@@ -71,6 +71,7 @@ CommandContext CommandParser::parse(int argc, char* argv[])
     }
 
     context.command = found_command;
+    context.command_specified = (command_index != -1);
 
     // Parse all arguments, skipping the command if found
     for (int i = 1; i < argc; ++i)
