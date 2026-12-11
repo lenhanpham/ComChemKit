@@ -35,7 +35,8 @@
 #ifndef JOB_CHECKER_H
 #define JOB_CHECKER_H
 
-#include "extraction/qc_extractor.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include <memory>
 #include <string>
 #include <string_view>
@@ -494,25 +495,13 @@ private:
     JobCheckResult check_pcm_directly(const std::string& log_file);
 
     /**
-     * @brief Stream-scan a log file in backward 128 KB chunks for a literal pattern
-     * @param filename Path to log file to scan
-     * @param pattern Literal byte sequence to search for
-     * @return true if the pattern occurs anywhere in the file, false otherwise
-     *
-     * Searches from the end of the file backward in fixed-size chunks with
-     * boundary overlap so patterns near EOF match on the first read without
-     * loading the entire file into memory.
-     */
-    bool file_contains_pattern(const std::string& filename, std::string_view pattern);
-
-    /**
      * @brief Stream-scan a log file in backward 128 KB chunks for imaginary frequencies
      * @param log_file Path to log file to scan
      * @return true if any "Frequencies --" line contains a negative frequency value
      *
-     * Scans from the end of the file backward (where Gaussian frequency blocks
-     * typically reside) using zero-allocation std::string_view slicing and
-     * stops immediately upon encountering the first negative frequency.
+     * Scans from the end of the file backward via Utils::stream_line_chunks_backward()
+     * using zero-allocation std::string_view slicing and stops immediately upon
+     * encountering the first negative frequency.
      */
     bool has_imaginary_frequency(const std::string& log_file);
 
@@ -537,40 +526,11 @@ private:
     std::string read_file_tail(const std::string& filename, size_t lines = 10);
 
     /**
-     * @brief Read complete file content with resource management
+     * @brief Read complete file content via Utils::read_file_unified
      * @param filename Path to file to read
      * @return String containing complete file content
-     *
-     * Reads entire file content while respecting memory limits and file handle
-     * constraints. Uses the ProcessingContext resource managers for coordination.
-     *
-     * @note Should only be used for files that have been validated for size
-     *       to prevent memory exhaustion
      */
     std::string read_file_content(const std::string& filename);
-
-    /**
-     * @brief Unified file reading function with flexible options
-     * @param filename Path to file to read
-     * @param read_mode Mode for reading: FULL, TAIL, or SMART
-     * @param tail_lines Number of lines to read from end (for TAIL/SMART modes)
-     * @return String containing the requested file content
-     *
-     * Provides efficient file reading with multiple modes:
-     * - FULL: Read entire file (for full pattern matching)
-     * - TAIL: Read only last N lines (for end-of-file patterns)
-     * - SMART: Read tail first, fallback to full if needed
-     *
-     * Uses efficient backward seeking for tail reads on large files.
-     */
-    enum class FileReadMode
-    {
-        FULL,
-        TAIL,
-        SMART
-    };
-    std::string
-    read_file_unified(const std::string& filename, FileReadMode mode = FileReadMode::TAIL, size_t tail_lines = 10);
 
     /** @} */  // end of FileReading group
 

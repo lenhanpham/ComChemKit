@@ -6,13 +6,13 @@
  */
 
 #include "rmsd/matrix.h"
+#include "core/signal_handler.h"
 #include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <sstream>
 #include <thread>
 
-extern std::atomic<bool> g_shutdown_requested;
 
 namespace Rmsd
 {

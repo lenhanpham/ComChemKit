@@ -142,7 +142,15 @@ class MarcusReportTests(unittest.TestCase):
             self.assertIsNotNone(match, name)
             return match.group(1)
 
-        title = f'{macro("COMCHEMKIT_NAME")} {macro("COMCHEMKIT_STRING")} developed by {macro("COMCHEMKIT_AUTHOR")}'
+        def version_string():
+            major = re.search(r'^#define\s+COMCHEMKIT_MAJOR\s+(\d+)', version_header, re.MULTILINE)
+            minor = re.search(r'^#define\s+COMCHEMKIT_MINOR\s+(\d+)', version_header, re.MULTILINE)
+            patch = re.search(r'^#define\s+COMCHEMKIT_PATCH\s+(\d+)', version_header, re.MULTILINE)
+            if major and minor and patch:
+                return f"v{major.group(1)}.{minor.group(1)}.{patch.group(1)}"
+            return macro("COMCHEMKIT_STRING")
+
+        title = f'{macro("COMCHEMKIT_NAME")} {version_string()} developed by {macro("COMCHEMKIT_AUTHOR")}'
         border = "*" * 61
         expected = "\n".join([
             " " * 61,

@@ -1,5 +1,4 @@
 # Makefile for ComChemKit
-# Enhanced Safety Edition v0.000.1
 
 # Directory structure
 SRC_DIR = src
@@ -67,10 +66,13 @@ endif
 
 # Source files
 SOURCES = $(SRC_DIR)/main.cpp \
-          $(SRC_DIR)/commands/signal_handler.cpp \
+          $(SRC_DIR)/core/signal_handler.cpp \
+          $(SRC_DIR)/core/job_scheduler.cpp \
+          $(SRC_DIR)/core/resource_manager.cpp \
+          $(SRC_DIR)/core/file_discovery.cpp \
           $(SRC_DIR)/extraction/qc_extractor.cpp \
-          $(SRC_DIR)/job_management/job_scheduler.cpp \
           $(SRC_DIR)/commands/command_system.cpp \
+          $(SRC_DIR)/commands/command_helpers.cpp \
           $(SRC_DIR)/job_management/job_checker.cpp \
           $(SRC_DIR)/utilities/config_manager.cpp \
           $(SRC_DIR)/utilities/metadata.cpp \
@@ -78,6 +80,7 @@ SOURCES = $(SRC_DIR)/main.cpp \
           $(SRC_DIR)/extraction/coord_extractor.cpp \
           $(SRC_DIR)/input_gen/parameter_parser.cpp \
           $(SRC_DIR)/utilities/utils.cpp \
+          $(SRC_DIR)/utilities/file_io.cpp \
           $(SRC_DIR)/ui/interactive_mode.cpp \
           $(SRC_DIR)/input_gen/create_input.cpp \
           $(SRC_DIR)/ui/help_utils.cpp \
@@ -116,10 +119,13 @@ SOURCES = $(SRC_DIR)/main.cpp \
           $(SRC_DIR)/marcus/marcus_io.cpp \
           $(SRC_DIR)/commands/marcus_command.cpp
 
-HEADERS = $(SRC_DIR)/commands/signal_handler.h \
+HEADERS = $(SRC_DIR)/core/signal_handler.h \
+          $(SRC_DIR)/core/job_scheduler.h \
+          $(SRC_DIR)/core/resource_manager.h \
+          $(SRC_DIR)/core/file_discovery.h \
           $(SRC_DIR)/extraction/qc_extractor.h \
-          $(SRC_DIR)/job_management/job_scheduler.h \
           $(SRC_DIR)/commands/command_system.h \
+          $(SRC_DIR)/commands/command_helpers.h \
           $(SRC_DIR)/job_management/job_checker.h \
           $(SRC_DIR)/utilities/config_manager.h \
           $(SRC_DIR)/utilities/metadata.h \
@@ -127,6 +133,7 @@ HEADERS = $(SRC_DIR)/commands/signal_handler.h \
           $(SRC_DIR)/extraction/coord_extractor.h \
           $(SRC_DIR)/input_gen/parameter_parser.h \
           $(SRC_DIR)/utilities/utils.h \
+          $(SRC_DIR)/utilities/file_io.h \
           $(SRC_DIR)/utilities/version.h \
           $(SRC_DIR)/ui/interactive_mode.h \
           $(SRC_DIR)/input_gen/create_input.h \

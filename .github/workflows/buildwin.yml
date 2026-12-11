@@ -1,10 +1,10 @@
-name: Build and Release ComChemKit
+name: Build and Release ComChemKit (Windows)
 
 on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag name (e.g., v0.1.0)'
+        description: 'Release tag name (must match src/utilities/version.h, e.g., v0.1.8)'
         required: true
         type: string
       release_name:
@@ -32,115 +32,101 @@ jobs:
     runs-on: windows-latest
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-    - name: Setup MSYS2
-      uses: msys2/setup-msys2@v2
-      with:
-        msystem: MINGW64
-        install: >-
-          mingw-w64-x86_64-clang
-          mingw-w64-x86_64-cmake
-          mingw-w64-x86_64-make
-          mingw-w64-x86_64-lld
-          mingw-w64-x86_64-gcc-libs
-          mingw-w64-x86_64-binutils
-
-    - name: Configure and Build
-      shell: msys2 {0}
-      run: |
-        # Clean and create build directory
-        if [ -d build ]; then rm -rf build; fi
-        mkdir build
-        cd build
-
-        # Configure with CMake for static linking with Clang
-        echo "Configuring with CMake (static linking with Clang)..."
-        cmake .. -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -fuse-ld=lld" -DCMAKE_SHARED_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -fuse-ld=lld"
-        if [ $? -ne 0 ]; then
-            echo "Error configuring with CMake"
+      - name: Verify release tag matches src/utilities/version.h
+        shell: pwsh
+        run: |
+          $header = Get-Content -Raw "src/utilities/version.h"
+          $major = [regex]::Match($header, '#define\s+COMCHEMKIT_MAJOR\s+(\d+)').Groups[1].Value
+          $minor = [regex]::Match($header, '#define\s+COMCHEMKIT_MINOR\s+(\d+)').Groups[1].Value
+          $patch = [regex]::Match($header, '#define\s+COMCHEMKIT_PATCH\s+(\d+)').Groups[1].Value
+          $expected = "v$major.$minor.$patch"
+          $actual = "${{ inputs.tag_name }}"
+          Write-Host "Header version: $expected | Requested tag: $actual"
+          if ($actual -ne $expected) {
+            Write-Error "Tag mismatch: requested '$actual' does not match src/utilities/version.h ('$expected')."
             exit 1
-        fi
+          }
 
-        # Build the project
-        echo "Building project (static linking)..."
-        cmake --build . -j$(nproc)
-        if [ $? -ne 0 ]; then
-            echo "Error building project"
-            exit 1
-        fi
+      - name: Setup MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            mingw-w64-x86_64-clang
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-lld
+            mingw-w64-x86_64-gcc-libs
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-python
 
-        cd ..
+      - name: Configure, Build, and Test
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
 
-        echo "Build completed successfully!"
-        echo "Executable created: build/bin/cck.exe"
+          rm -rf build
+          cmake -S . -B build -G "MinGW Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=17 \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -fuse-ld=lld" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -fuse-ld=lld"
 
-        # Check file size
-        FILE_SIZE=$(stat -c%s build/bin/cck.exe)
-        FILE_SIZE_MB=$((FILE_SIZE / 1048576))
-        echo "File size: $FILE_SIZE bytes (~$FILE_SIZE_MB MB)"
+          cmake --build build -j$(nproc)
 
-        # Check for DLL dependencies
-        echo "Checking for DLL dependencies..."
-        if command -v llvm-objdump >/dev/null 2>&1; then
-            llvm-objdump -p build/bin/cck.exe | grep "DLL Name" > temp_deps.txt || true
-            if [ -s temp_deps.txt ]; then
-                echo "Dependencies found:"
-                cat temp_deps.txt
-                rm temp_deps.txt
-            else
-                echo "No DLL dependencies found (fully static)"
-            fi
-        else
-            echo "llvm-objdump not available, skipping dependency check"
-        fi
+          echo "Executable created: build/bin/cck.exe"
+          FILE_SIZE=$(stat -c%s build/bin/cck.exe)
+          echo "File size: ${FILE_SIZE} bytes (~$((FILE_SIZE / 1048576)) MB)"
 
-        # Collect release assets
-        echo "Collecting release assets..."
-        mkdir -p dist
-        cp build/bin/cck.exe dist/
-        cp resources/QUICK_START.txt dist/
-        cp resources/add_to_path.bat dist/
-        echo "Contents of dist/:" && ls -lh dist/
+          echo "Checking DLL dependencies..."
+          if command -v llvm-objdump >/dev/null 2>&1; then
+            llvm-objdump -p build/bin/cck.exe | grep "DLL Name" || echo "No DLL dependencies found"
+          fi
 
-        # Test executable
-        echo "Testing executable..."
-        ./build/bin/cck.exe --version
-        if [ $? -ne 0 ]; then
-            echo "Warning: Executable test failed, but binary was created"
-        else
-            echo "Executable test passed!"
-        fi
+          echo "Verifying executable..."
+          ./build/bin/cck.exe --version
 
-    - name: Prepare Release Assets
-      shell: pwsh
-      run: |
-        Compress-Archive -Path "dist/*" -DestinationPath "ComChemKit-windows-x64.zip" -Force
-        Write-Host "ZIP contents:"
-        Get-ChildItem -Path "dist"
-        Write-Host "ZIP file:"
-        Get-ChildItem -Path "ComChemKit-windows-x64.zip"
-    - name: Create GitHub Release
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      shell: pwsh
-      run: |
-        $notes = "${{ inputs.release_notes }}"
-        if ("${{ inputs.prerelease }}" -eq "true") {
-          gh release create "${{ inputs.tag_name }}" `
-            --title "${{ inputs.release_name }}" `
-            --notes $notes `
-            --prerelease `
-            "ComChemKit-windows-x64.zip"
-        } else {
-          gh release create "${{ inputs.tag_name }}" `
-            --title "${{ inputs.release_name }}" `
-            --notes $notes `
-            "ComChemKit-windows-x64.zip"
-        }
+          echo "Running CTest regression suite..."
+          ctest --test-dir build --output-on-failure
 
-    - name: Generate artifact attestation
-      uses: actions/attest-build-provenance@v2
-      with:
-        subject-path: ./ComChemKit-windows-x64.zip
+          echo "Collecting release assets..."
+          mkdir -p dist
+          cp build/bin/cck.exe dist/
+          cp resources/QUICK_START.txt dist/
+          cp resources/add_to_path.bat dist/
+          ls -lh dist/
+
+      - name: Package Release Assets & SHA256 Checksum
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/*" -DestinationPath "ComChemKit-windows-x64.zip" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 "ComChemKit-windows-x64.zip").Hash.ToLower()
+          "$hash  ComChemKit-windows-x64.zip" | Out-File -Encoding ascii -NoNewline "SHA256SUMS.txt"
+          Get-Content "SHA256SUMS.txt"
+
+      - name: Create GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $args = @(
+            "release", "create", "${{ inputs.tag_name }}",
+            "--title", "${{ inputs.release_name }}",
+            "--notes", "${{ inputs.release_notes }}"
+          )
+          if ("${{ inputs.prerelease }}" -eq "true") {
+            $args += "--prerelease"
+          }
+          $args += "ComChemKit-windows-x64.zip"
+          $args += "SHA256SUMS.txt"
+          & gh @args
+
+      - name: Generate artifact attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ./ComChemKit-windows-x64.zip

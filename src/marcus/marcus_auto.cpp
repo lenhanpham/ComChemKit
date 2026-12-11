@@ -1,4 +1,5 @@
 #include "marcus/marcus_auto.h"
+#include "core/signal_handler.h"
 #include "marcus/marcus_calculator.h"
 #include "marcus/marcus_input_gen.h"
 #include "marcus/marcus_io.h"
@@ -41,7 +42,6 @@
 #include <unistd.h>
 #endif
 
-extern std::atomic<bool> g_shutdown_requested;
 extern volatile std::sig_atomic_t g_shutdown_signal;
 
 namespace Marcus {

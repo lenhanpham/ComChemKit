@@ -34,7 +34,7 @@
 #ifndef COMMAND_SYSTEM_H
 #define COMMAND_SYSTEM_H
 
-#include "job_management/job_scheduler.h"
+#include "core/job_scheduler.h"
 #include <string>
 #include <unordered_map>
 #include <vector>

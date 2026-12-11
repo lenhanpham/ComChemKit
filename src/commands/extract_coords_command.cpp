@@ -1,6 +1,7 @@
 #include "commands/extract_coords_command.h"
+#include "commands/command_helpers.h"
+#include "core/signal_handler.h"
 #include "ui/help_utils.h"
-#include "commands/signal_handler.h"
 #include <sstream>
 #include <filesystem>
 #include <iostream>
@@ -12,8 +13,6 @@
 #include <thread>
 #include <atomic>
 #include <memory>
-
-extern std::atomic<bool> g_shutdown_requested;
 
 std::string ExtractCoordsCommand::get_name() const {
     return "xyz";
@@ -143,61 +142,16 @@ int ExtractCoordsCommand::execute(const CommandContext& context)
         }
         else
         {
-            // Find all log files
-            // If using default extension (.log), search for both .log and .out files (case-insensitive)
-            bool is_log_ext = (context.extension.length() == 4 &&
-                               std::tolower(static_cast<unsigned char>(context.extension[1])) == 'l' &&
-                               std::tolower(static_cast<unsigned char>(context.extension[2])) == 'o' &&
-                               std::tolower(static_cast<unsigned char>(context.extension[3])) == 'g');
-            if (is_log_ext)
-            {
-                // findLogFiles() performs case-insensitive extension matching
-                std::vector<std::string> extensions = {".log", ".out"};
-                if (context.batch_size > 0)
-                {
-                    log_files = findLogFiles(extensions, context.max_file_size_mb, context.batch_size);
-                }
-                else
-                {
-                    log_files = findLogFiles(extensions, context.max_file_size_mb);
-                }
-            }
-            else
-            {
-                if (context.batch_size > 0)
-                {
-                    log_files = findLogFiles(context.extension, context.max_file_size_mb, context.batch_size);
-                }
-                else
-                {
-                    log_files = findLogFiles(context.extension, context.max_file_size_mb);
-                }
-            }
+            log_files = CommandHelpers::discover_log_files(context);
         }
 
         if (log_files.empty())
         {
-            if (!context.quiet)
-            {
-                std::cout << "No valid " << context.extension << " files found." << std::endl;
-            }
+            CommandHelpers::print_no_files_found(context);
             return 0;
         }
 
-        auto processing_context = std::make_shared<ProcessingContext>(298.15,  // Default temp, not used
-                                                                      1.0,     // Default pressure, not used
-                                                                      1000,    // Default conc, not used
-                                                                      false,   // use_input_temp not relevant
-                                                                      false,   // use_input_pressure not relevant
-                                                                      context.requested_threads,
-                                                                      context.extension,
-                                                                      context.max_file_size_mb,
-                                                                      context.job_resources);
-
-        if (0 > 0)
-        {
-            processing_context->memory_monitor->set_memory_limit(0);
-        }
+        auto processing_context = CommandHelpers::create_processing_context(context, log_files.size());
 
         CoordExtractor extractor(processing_context, context.quiet);
 
@@ -207,6 +161,7 @@ int ExtractCoordsCommand::execute(const CommandContext& context)
 
         if (!context.quiet)
         {
+            printResourceUsage(*processing_context, context.quiet);
             auto errors = processing_context->error_collector->get_errors();
             if (!errors.empty())
             {

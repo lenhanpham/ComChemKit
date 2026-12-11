@@ -1,6 +1,8 @@
 #include "commands/ivcoord_command.h"
+#include "commands/command_helpers.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include "ui/help_utils.h"
-#include "commands/signal_handler.h"
 #include "input_gen/parameter_parser.h"
 #include "utilities/config_manager.h"
 #include "ivcoord/ivcoord_runner.h"
@@ -17,7 +19,6 @@
 #include <thread>
 #include <vector>
 
-extern std::atomic<bool> g_shutdown_requested;
 extern ConfigManager     g_config_manager;
 
 // ---------------------------------------------------------------------------
@@ -281,12 +282,8 @@ int IVCoordCommand::execute(const CommandContext& context)
     std::mutex          console_mutex;
     std::atomic<int>    exit_code{0};
 
-    unsigned int num_threads = context.requested_threads > 0
-                                   ? context.requested_threads
-                                   : std::thread::hardware_concurrency();
-    if (num_threads == 0) num_threads = 1;
-    if (num_threads > static_cast<unsigned int>(log_files.size()))
-        num_threads = static_cast<unsigned int>(log_files.size());
+    auto processing_context = CommandHelpers::create_processing_context(context, log_files.size());
+    unsigned int num_threads = processing_context->requested_threads;
 
     if (!context.quiet)
     {
@@ -396,8 +393,7 @@ int IVCoordCommand::execute(const CommandContext& context)
     {
         const auto                          end_time = std::chrono::high_resolution_clock::now();
         const std::chrono::duration<double> duration = end_time - start_time;
-        std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << duration.count()
-                  << " seconds" << std::endl;
+        CommandHelpers::print_completion_footer(*processing_context, duration.count(), context.quiet);
     }
 
     return exit_code.load();

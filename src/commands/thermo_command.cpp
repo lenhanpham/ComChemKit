@@ -1,7 +1,9 @@
 #include "commands/thermo_command.h"
 #include "ui/help_utils.h"
 #include "thermo/help_utils.h"
-#include "commands/signal_handler.h"
+#include "commands/command_helpers.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include "thermo/thermo.h"
 #include <chrono>
 #include <iomanip>
@@ -15,7 +17,6 @@
 #include <atomic>
 #include <memory>
 
-extern std::atomic<bool> g_shutdown_requested;
 
 std::string ThermoCommand::get_name() const {
     return "thermo";
@@ -372,49 +373,42 @@ int ThermoCommand::execute(const CommandContext& context)
 
         // Process files using thermo interface
         ThermoInterface::ThermoResult result;
+        size_t                        work_item_count = 1;
 
         if (!context.files.empty())
         {
             // Process multiple files
-            result = ThermoInterface::process_batch(settings, context, context.files);
+            work_item_count = context.files.size();
+            result          = ThermoInterface::process_batch(settings, context, context.files);
         }
         else if (!settings.input_file.empty())
         {
             // Process single file
-            result = ThermoInterface::process_file(settings, context);
+            work_item_count = 1;
+            result          = ThermoInterface::process_file(settings, context);
         }
         else
         {
-            // Auto-detect files in current directory
-            std::vector<std::string> auto_files;
-            for (const auto& entry : std::filesystem::directory_iterator("."))
-            {
-                if (entry.is_regular_file())
-                {
-                    std::string filename = entry.path().filename().string();
-                    std::string ext      = entry.path().extension().string();
-
-                    // Check for supported quantum chemistry output files
-                    if (ext == ".log" || ext == ".out" || ext == ".LOG" || ext == ".OUT" || ext == ".output")
-                    {
-                        auto_files.push_back(filename);
-                    }
-                }
-            }
+            // Auto-detect files in current directory via core file discovery (shutdown-aware, sorted)
+            const std::vector<std::string> supported_exts = {".log", ".out", ".output"};
+            std::vector<std::string>       auto_files     = findLogFiles(supported_exts, context.max_file_size_mb);
 
             if (auto_files.empty())
             {
                 std::cerr << "No suitable input files found in current directory." << std::endl;
-                std::cerr << "Supported extensions: .log, .out" << std::endl;
+                std::cerr << "Supported extensions: .log, .out, .output" << std::endl;
                 return 1;
             }
 
+            work_item_count = auto_files.size();
             if (!context.quiet)
             {
                 std::cout << "Found " << auto_files.size() << " input files for processing." << std::endl;
             }
             result = ThermoInterface::process_batch(settings, context, auto_files);
         }
+
+        auto processing_context = CommandHelpers::create_processing_context(context, work_item_count);
 
         // Report results
         if (result.success)
@@ -432,8 +426,7 @@ int ThermoCommand::execute(const CommandContext& context)
                 }
                 const auto                          end_time = std::chrono::high_resolution_clock::now();
                 const std::chrono::duration<double> duration = end_time - start_time;
-                std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << duration.count()
-                          << " seconds" << std::endl;
+                CommandHelpers::print_completion_footer(*processing_context, duration.count(), context.quiet);
             }
             return 0;
         }

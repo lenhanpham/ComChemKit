@@ -1,6 +1,7 @@
 #include "commands/create_input_command.h"
+#include "commands/command_helpers.h"
+#include "core/signal_handler.h"
 #include "ui/help_utils.h"
-#include "commands/signal_handler.h"
 #include "utilities/utils.h"
 #include "utilities/config_manager.h"
 #include "input_gen/parameter_parser.h"
@@ -15,8 +16,6 @@
 #include <thread>
 #include <atomic>
 #include <memory>
-
-extern std::atomic<bool> g_shutdown_requested;
 
 extern ConfigManager g_config_manager;
 
@@ -678,7 +677,7 @@ void CreateInputCommand::parse_args(int argc, char* argv[], int& i, CommandConte
                            ::toupper);
             ci_print_level = parser.getString("print_level", ci_print_level);
             ci_extra_keywords =
-                Utils::parseExtraKeywords(parser.getString("route_extra_keywords", ci_extra_keywords));
+                CreateInput::parseExtraKeywords(parser.getString("route_extra_keywords", ci_extra_keywords));
             std::string extra_options_value = parser.getString("extra_options", "DEFAULT_VALUE");
 #ifdef DEBUG_BUILD
             std::cout << "DEBUG: extra_options loaded: '" << extra_options_value
@@ -1079,6 +1078,7 @@ int CreateInputCommand::execute(const CommandContext& context)
         if (!context.quiet)
         {
             creator.print_summary(total_summary, "Input file creation");
+            printResourceUsage(*processing_context, context.quiet);
         }
 
         // Check for errors

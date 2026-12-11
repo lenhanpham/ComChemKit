@@ -6,8 +6,10 @@
  */
 
 #include "commands/rmsd_command.h"
+#include "commands/command_helpers.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include "ui/help_utils.h"
-#include "extraction/qc_extractor.h"
 #include "rmsd/matrix.h"
 #include "rmsd/rmsd_io.h"
 #include "rmsd/struct_list.h"
@@ -23,7 +25,6 @@
 #include <unistd.h>
 #endif
 
-extern std::atomic<bool> g_shutdown_requested;
 extern ConfigManager g_config_manager;
 
 namespace fs = std::filesystem;
@@ -460,16 +461,21 @@ int RmsdCommand::run_matrix(const CommandContext& context) const
             return 1;
         }
     }
-    // Extract-consistent threads + memory (agreed scheme).
-    unsigned threads = calculateSafeThreadCount(context.requested_threads, static_cast<unsigned>(entries.size()),
-        context.job_resources);
-    size_t mem_mb = calculateSafeMemoryLimit(memory_limit_mb_, threads, context.job_resources);
+    const auto matrix_start_time = std::chrono::high_resolution_clock::now();
+
+    // Extract-consistent threads + memory via core ProcessingContext.
+    auto processing_context =
+        CommandHelpers::create_processing_context(context, entries.size(), memory_limit_mb_);
+    unsigned threads = processing_context->requested_threads;
+    size_t   mem_mb  = processing_context->memory_monitor->get_max_usage() / (1024ULL * 1024ULL);
     uint64_t max_mem = static_cast<uint64_t>(mem_mb) * 1024ULL * 1024ULL;
     if (!max_mem_str_.empty())
     {
         try
         {
             max_mem = Rmsd::parse_mem_size(max_mem_str_);
+            processing_context->memory_monitor->set_memory_limit(
+                std::max<size_t>(1, static_cast<size_t>(max_mem / (1024ULL * 1024ULL))));
         }
         catch (const std::exception& e)
         {
@@ -665,6 +671,12 @@ int RmsdCommand::run_matrix(const CommandContext& context) const
         return 1;
     }
     std::cout << "wrote " << out_path << " (" << (re - rs) << "/" << entries.size() << " rows, " << total << " pairs)\n";
+    if (!context.quiet)
+    {
+        const auto                          matrix_end_time = std::chrono::high_resolution_clock::now();
+        const std::chrono::duration<double> duration        = matrix_end_time - matrix_start_time;
+        CommandHelpers::print_completion_footer(*processing_context, duration.count(), context.quiet);
+    }
     return 0;
 }
 
