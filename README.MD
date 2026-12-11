@@ -1825,7 +1825,7 @@ The thermo module implements advanced parallel processing specifically designed 
    - Non-blocking error collection
 
 ## Current version
-- **v0.1.7** Release version
+- **v0.1.8** Release version
 
 ## Contributing and Issues
 
