@@ -1,5 +1,6 @@
 #include "job_management/job_checker.h"
 #include "utilities/config_manager.h"
+#include "utilities/file_io.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -632,7 +633,7 @@ JobCheckResult JobChecker::check_job_status(const std::string& log_file) {
 
     try {
         // Use unified reading with TAIL mode for efficiency
-        std::string tail_content = read_file_unified(log_file, FileReadMode::TAIL, 10);
+        std::string tail_content = Utils::read_tail_lines(log_file, 10);
 
         // Check for normal termination first
         if (check_normal_termination(tail_content)) {
@@ -651,7 +652,7 @@ JobCheckResult JobChecker::check_job_status(const std::string& log_file) {
         }
 
         // Check for PCM failure: check already-read tail first, then stream backward in chunks
-        if (check_pcm_failure(tail_content) || file_contains_pattern(log_file, "failed in PCMMkU")) {
+        if (check_pcm_failure(tail_content) || Utils::file_contains_pattern_backward(log_file, "failed in PCMMkU")) {
             result.status = JobStatus::PCM_FAILED;
             result.error_message = "failed in PCMMkU";
             result.related_files = find_related_files(log_file);
@@ -742,7 +743,7 @@ JobCheckResult JobChecker::check_completed_directly(const std::string& log_file)
     JobCheckResult result(log_file, JobStatus::UNKNOWN);
 
     try {
-        std::string tail_content = read_file_unified(log_file, FileReadMode::TAIL, 10);
+        std::string tail_content = Utils::read_tail_lines(log_file, 10);
 
         if (check_normal_termination(tail_content)) {
             result.status = JobStatus::COMPLETED;
@@ -765,7 +766,7 @@ JobCheckResult JobChecker::check_error_directly(const std::string& log_file) {
 
     try {
         // Use unified reading with TAIL mode for efficiency
-        std::string tail_content = read_file_unified(log_file, FileReadMode::TAIL, 10);
+        std::string tail_content = Utils::read_tail_lines(log_file, 10);
 
         // Check for normal termination first - if found, skip file
         if (check_normal_termination(tail_content)) {
@@ -804,7 +805,7 @@ JobCheckResult JobChecker::check_pcm_directly(const std::string& log_file) {
     try {
         // PCM failures often appear near the end, try tail first with SMART mode
         // This will read tail first, and only read full if pattern might be elsewhere
-        std::string content = read_file_unified(log_file, FileReadMode::TAIL, 100);
+        std::string content = Utils::read_tail_lines(log_file, 100);
 
         //// If not found in tail, check full file
         //if (!check_pcm_failure(content)) {
@@ -834,90 +835,28 @@ JobCheckResult JobChecker::check_pcm_directly(const std::string& log_file) {
 }
 
 std::string JobChecker::read_file_tail(const std::string& filename, size_t lines) {
-    // Delegate to unified function with TAIL mode for backward compatibility
-    return read_file_unified(filename, FileReadMode::TAIL, lines);
+    return Utils::read_tail_lines(filename, lines);
 }
 
 std::string JobChecker::read_file_content(const std::string& filename) {
-    // Delegate to unified function with FULL mode for backward compatibility
-    return read_file_unified(filename, FileReadMode::FULL);
-}
-
-bool JobChecker::file_contains_pattern(const std::string& filename, std::string_view pattern) {
-    if (pattern.empty()) return true;
-
-    std::ifstream file(filename, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        throw std::runtime_error("Cannot open file: " + filename);
-    }
-
-    const std::streamoff file_size = file.tellg();
-    if (file_size <= 0 || static_cast<size_t>(file_size) < pattern.size()) {
-        return false;
-    }
-
-    constexpr size_t CHUNK_SIZE = 128 * 1024;
-    const size_t overlap = pattern.size() - 1;
-    thread_local std::vector<char> buffer;
-    if (buffer.size() < CHUNK_SIZE + overlap) {
-        buffer.resize(CHUNK_SIZE + overlap);
-    }
-
-    std::streamoff pos = file_size;
-    size_t carry_len = 0;
-
-    while (pos > 0) {
-        const std::streamoff read_pos = std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(CHUNK_SIZE));
-        const size_t chunk_len = static_cast<size_t>(pos - read_pos);
-
-        // Shift saved head bytes of the previous (later-in-file) chunk right after this chunk
-        if (carry_len > 0) {
-            std::memmove(buffer.data() + chunk_len, buffer.data(), carry_len);
-        }
-
-        file.seekg(read_pos);
-        file.read(buffer.data(), static_cast<std::streamsize>(chunk_len));
-        const size_t actually_read = static_cast<size_t>(file.gcount());
-
-        std::string_view sv(buffer.data(), actually_read + carry_len);
-        if (sv.find(pattern) != std::string_view::npos) {
-            return true;
-        }
-
-        // Keep the first `overlap` bytes of this chunk at buffer[0..carry_len) for the next earlier chunk
-        carry_len = std::min(overlap, actually_read);
-        pos = read_pos;
-    }
-
-    return false;
+    return Utils::read_file_unified(filename, FileReadMode::FULL);
 }
 
 bool JobChecker::has_imaginary_frequency(const std::string& log_file) {
-    std::ifstream file(log_file, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        throw std::runtime_error("Cannot open file: " + log_file);
-    }
-
-    const std::streamoff file_size = file.tellg();
-    if (file_size <= 0) {
-        return false;
-    }
-
     constexpr std::string_view kFreqMarker = "Frequencies --";
-    constexpr size_t CHUNK_SIZE = 128 * 1024;
-    constexpr size_t MAX_CARRY = 1024 * 1024;
+    bool found = false;
 
-    auto scan_view_for_imag_freq = [&](std::string_view sv) -> bool {
+    Utils::stream_line_chunks_backward(log_file, [&](std::string_view sv) -> bool {
         size_t pos = 0;
         while ((pos = sv.find(kFreqMarker, pos)) != std::string_view::npos) {
             const size_t val_start = pos + kFreqMarker.size();
-            const size_t line_end = sv.find('\n', val_start);
-            std::string_view values = (line_end == std::string_view::npos)
-                                          ? sv.substr(val_start)
-                                          : sv.substr(val_start, line_end - val_start);
+            const size_t line_end  = sv.find('\n', val_start);
+            const std::string_view values = (line_end == std::string_view::npos)
+                                                ? sv.substr(val_start)
+                                                : sv.substr(val_start, line_end - val_start);
 
             // Parse numbers after "Frequencies --" using stack buffer (zero heap allocs)
-            char stack_buf[256];
+            char        stack_buf[256];
             std::string heap_buf;
             const char* p = nullptr;
             if (values.size() < sizeof(stack_buf)) {
@@ -930,13 +869,14 @@ bool JobChecker::has_imaginary_frequency(const std::string& log_file) {
             }
 
             while (*p != '\0') {
-                char* endptr = nullptr;
-                const double freq = std::strtod(p, &endptr);
+                char*        endptr = nullptr;
+                const double freq   = std::strtod(p, &endptr);
                 if (endptr == p) {
                     break;
                 }
                 if (freq < 0.0) {
-                    return true;
+                    found = true;
+                    return false;  // Stop streaming immediately
                 }
                 p = endptr;
             }
@@ -946,171 +886,10 @@ bool JobChecker::has_imaginary_frequency(const std::string& log_file) {
             }
             pos = line_end + 1;
         }
-        return false;
-    };
+        return true;
+    });
 
-    thread_local std::vector<char> chunk_buf;
-    if (chunk_buf.size() < CHUNK_SIZE) {
-        chunk_buf.resize(CHUNK_SIZE);
-    }
-
-    std::string tail_fragment;
-    std::streamoff pos = file_size;
-
-    while (pos > 0) {
-        const std::streamoff read_pos = std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(CHUNK_SIZE));
-        const size_t chunk_len = static_cast<size_t>(pos - read_pos);
-
-        if (chunk_buf.size() < chunk_len + tail_fragment.size()) {
-            chunk_buf.resize(chunk_len + tail_fragment.size());
-        }
-
-        file.seekg(read_pos);
-        file.read(chunk_buf.data(), static_cast<std::streamsize>(chunk_len));
-        const size_t actually_read = static_cast<size_t>(file.gcount());
-
-        if (!tail_fragment.empty()) {
-            std::memcpy(chunk_buf.data() + actually_read, tail_fragment.data(), tail_fragment.size());
-        }
-
-        const size_t total_len = actually_read + tail_fragment.size();
-        std::string_view full_view(chunk_buf.data(), total_len);
-
-        if (read_pos == 0) {
-            return scan_view_for_imag_freq(full_view);
-        }
-
-        const size_t first_nl = full_view.find('\n');
-        if (first_nl == std::string_view::npos) {
-            // Entire chunk has no newline; carry forward up to MAX_CARRY bytes
-            if (total_len <= MAX_CARRY) {
-                tail_fragment.assign(full_view.data(), full_view.size());
-            } else {
-                if (scan_view_for_imag_freq(full_view)) {
-                    return true;
-                }
-                tail_fragment.clear();
-            }
-        } else {
-            // Search complete lines after first_nl; save partial leading line for the next earlier chunk
-            if (scan_view_for_imag_freq(full_view.substr(first_nl + 1))) {
-                return true;
-            }
-            tail_fragment.assign(full_view.data(), first_nl);
-        }
-
-        pos = read_pos;
-    }
-
-    if (!tail_fragment.empty()) {
-        return scan_view_for_imag_freq(tail_fragment);
-    }
-    return false;
-}
-
-std::string JobChecker::read_file_unified(const std::string& filename,
-                                          FileReadMode mode,
-                                          size_t tail_lines) {
-    std::ifstream file(filename, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        throw std::runtime_error("Cannot open file: " + filename);
-    }
-
-    const std::streamoff file_size = file.tellg();
-    if (file_size <= 0) {
-        return "";
-    }
-
-    auto read_entire_file = [&]() -> std::string {
-        std::string content(static_cast<size_t>(file_size), '\0');
-        file.seekg(0, std::ios::beg);
-        file.read(&content[0], static_cast<std::streamsize>(file_size));
-        content.resize(static_cast<size_t>(file.gcount()));
-        return content;
-    };
-
-    // For FULL mode, read entire content directly without ostringstream overhead
-    if (mode == FileReadMode::FULL) {
-        return read_entire_file();
-    }
-
-    // For TAIL or SMART mode
-    if (mode == FileReadMode::TAIL || mode == FileReadMode::SMART) {
-        if (tail_lines == 0) {
-            return "";
-        }
-
-        auto slice_tail_lines = [&](const std::string& buf) -> std::string {
-            size_t start_pos = buf.length();
-            size_t newlines_to_find = tail_lines;
-
-            while (start_pos > 0 && newlines_to_find > 0) {
-                start_pos--;
-                if (buf[start_pos] == '\n') {
-                    newlines_to_find--;
-                }
-            }
-
-            if (start_pos > 0) {
-                return buf.substr(start_pos + 1);
-            }
-            return buf;
-        };
-
-        // Fast single-read path sized for typical Gaussian line lengths (~80-160 bytes)
-        const size_t initial_window = (tail_lines <= 20)
-                                          ? 4096
-                                          : std::max<size_t>(16384, tail_lines * 160);
-        std::streamoff pos = file_size;
-        const std::streamoff first_read_pos =
-            std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(initial_window));
-        const size_t first_chunk_len = static_cast<size_t>(pos - first_read_pos);
-
-        std::string first_chunk(first_chunk_len, '\0');
-        file.seekg(first_read_pos);
-        file.read(&first_chunk[0], static_cast<std::streamsize>(first_chunk_len));
-        first_chunk.resize(static_cast<size_t>(file.gcount()));
-
-        size_t lines_found = static_cast<size_t>(std::count(first_chunk.begin(), first_chunk.end(), '\n'));
-        pos = first_read_pos;
-
-        if (pos == 0 || lines_found >= tail_lines + 1) {
-            return slice_tail_lines(first_chunk);
-        }
-
-        // Slow path for unusually long lines: collect chunks in reverse, concatenate once (O(N))
-        std::vector<std::string> chunks;
-        chunks.push_back(std::move(first_chunk));
-        size_t total_bytes = chunks.back().size();
-        constexpr size_t EXTRA_CHUNK_SIZE = 16384;
-
-        while (pos > 0 && lines_found < tail_lines + 1) {
-            const std::streamoff read_pos =
-                std::max<std::streamoff>(0, pos - static_cast<std::streamoff>(EXTRA_CHUNK_SIZE));
-            const size_t chunk_len = static_cast<size_t>(pos - read_pos);
-
-            std::string chunk(chunk_len, '\0');
-            file.seekg(read_pos);
-            file.read(&chunk[0], static_cast<std::streamsize>(chunk_len));
-            chunk.resize(static_cast<size_t>(file.gcount()));
-
-            lines_found += static_cast<size_t>(std::count(chunk.begin(), chunk.end(), '\n'));
-            total_bytes += chunk.size();
-            chunks.push_back(std::move(chunk));
-            pos = read_pos;
-        }
-
-        std::string accumulated;
-        accumulated.reserve(total_bytes);
-        for (auto it = chunks.rbegin(); it != chunks.rend(); ++it) {
-            accumulated.append(*it);
-        }
-
-        return slice_tail_lines(accumulated);
-    }
-
-    // Fallback for any other mode
-    return read_entire_file();
+    return found;
 }
 
 

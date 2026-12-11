@@ -18,11 +18,11 @@
  * - Graceful shutdown handling for long-running operations
  */
 
-#include "extraction/qc_extractor.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include "ui/interactive_mode.h"
 #include "commands/command_system.h"
 #include "utilities/config_manager.h"
-#include "commands/signal_handler.h"
 #include "utilities/version.h"
 #include "commands/command_registry.h"
 #include "commands/extract_command.h"
@@ -35,39 +35,7 @@
 #include "commands/ivcoord_command.h"
 #include "commands/rmsd_command.h"
 #include "commands/marcus_command.h"
-#include <atomic>
-#include <csignal>
 #include <iostream>
-
-
-/**
- * @brief Global flag to indicate when a shutdown has been requested
- *
- * This atomic boolean is used to coordinate graceful shutdown across all threads
- * when a termination signal (SIGINT, SIGTERM) is received. All long-running
- * operations should periodically check this flag and terminate cleanly.
- */
-std::atomic<bool> g_shutdown_requested{false};
-volatile std::sig_atomic_t g_shutdown_signal = 0;
-
-/**
- * @brief Signal handler for graceful shutdown
- *
- * This function is called when the application receives termination signals
- * (SIGINT from Ctrl+C, SIGTERM from system shutdown, etc.). It sets the global
- * shutdown flag to coordinate clean termination of all threads and operations.
- *
- * @param signal The signal number that was received
- *
- * @note This function is signal-safe and only performs async-signal-safe operations
- * @see g_shutdown_requested
- */
-void signalHandler(int signal)
-{
-    g_shutdown_signal = signal;
-    g_shutdown_requested.store(true);
-}
-
 
 /**
  * @brief Main entry point for the ComChemKit application
@@ -148,8 +116,7 @@ int main(int argc, char* argv[])
     registry.register_command(std::make_unique<MarcusCommand>());
 
     // Install signal handlers for graceful shutdown
-    std::signal(SIGINT, signalHandler);
-    std::signal(SIGTERM, signalHandler);
+    setup_signal_handlers();
 
     try
     {

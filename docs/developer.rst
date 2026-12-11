@@ -15,12 +15,17 @@ ComChemKit is a C++17 application designed for high-performance processing of co
 
    ├── src/
    │   ├── main.cpp                           # Application entry point
-   │   ├── commands/                          # Command Pattern routing & CLI handlers
+   │   ├── core/                              # Shared runtime infrastructure (zero feature coupling)
+   │   │   ├── file_discovery.h / .cpp        # Case-insensitive findLogFiles & safe numeric parsing
+   │   │   ├── job_scheduler.h / .cpp         # SLURM / PBS / SGE / LSF resource detection
+   │   │   ├── resource_manager.h / .cpp      # ProcessingContext, MemoryMonitor, FileHandleManager, scaling
+   │   │   └── signal_handler.h / .cpp        # Global SIGINT/SIGTERM graceful shutdown state
+   │   ├── commands/                          # Command Pattern routing & thin CLI handlers
    │   │   ├── icommand.h                     # Base command interface
+   │   │   ├── command_helpers.h / .cpp       # Shared log discovery, context setup, & completion footers
    │   │   ├── command_registry.h / .cpp      # Singleton command registry
    │   │   ├── command_system.h / .cpp        # CLI option & context parser
-   │   │   ├── signal_handler.h / .cpp        # Graceful SIGINT/SIGTERM handling
-   │   │   ├── checker_command.h / .cpp       # Job status checker (done/errors/pcm/imode)
+   │   │   ├── checker_command.h / .cpp       # Job status checker (done/errors/pcm/imode/check)
    │   │   ├── create_input_command.h / .cpp  # Input generation (ci)
    │   │   ├── extract_command.h / .cpp       # Default thermodynamic extraction (extract)
    │   │   ├── extract_au_command.h / .cpp    # Single-file component breakdown (extract-au)
@@ -31,8 +36,8 @@ ComChemKit is a C++17 application designed for high-performance processing of co
    │   │   ├── rmsd_command.h / .cpp          # RMSD structure comparison (rmsd)
    │   │   └── thermo_command.h / .cpp        # OpenThermo analysis (thermo)
    │   ├── extraction/
-   │   │   ├── coord_extractor.h / .cpp       # Cartesian coordinate -> XYZ extractor
-   │   │   └── qc_extractor.h / .cpp          # Multi-threaded log extractor & resource managers
+   │   │   ├── coord_extractor.h / .cpp       # Backward-chunked Cartesian coordinate -> XYZ extractor
+   │   │   └── qc_extractor.h / .cpp          # Single-pass multi-threaded thermodynamic log extractor
    │   ├── high_level/
    │   │   └── high_level_energy.h / .cpp     # Single-pass streaming high-kj/high-au/extract-au engine
    │   ├── input_gen/
@@ -72,16 +77,15 @@ ComChemKit is a C++17 application designed for high-performance processing of co
    │   │   ├── omp_config.h                   # OpenMP thread detection
    │   │   └── help_utils.h / .cpp
    │   ├── job_management/
-   │   │   ├── job_checker.h / .cpp           # Log status classification & organization
-   │   │   └── job_scheduler.h / .cpp         # SLURM/PBS/SGE/LSF resource detection
+   │   │   └── job_checker.h / .cpp           # Log status classification & organization
    │   ├── ui/
    │   │   ├── help_utils.h / .cpp            # CLI help menus
    │   │   └── interactive_mode.h / .cpp      # Interactive shell mode
    │   └── utilities/
    │       ├── config_manager.h / .cpp        # Configuration file loader
-   │       ├── loadfile.h / .cpp              # Shared file loading helpers
+   │       ├── file_io.h / .cpp               # Universal high-performance file I/O & 128 KB streaming
    │       ├── metadata.h / .cpp              # Program banner & metadata
-   │       ├── utils.h / .cpp                 # Unified file reader (FULL/TAIL/SMART) & helpers
+   │       ├── utils.h / .cpp                 # General utility helpers (re-exports file_io.h)
    │       └── version.h                      # Version constants
    ├── tests/                                 # Automated CTest & fixture suites
    ├── docs/                                  # Sphinx & Breathe/Exhale documentation
@@ -149,6 +153,28 @@ Core & Feature Modules
     - ``marcus_calculator.h/.cpp``: Extracts two-level electronic/thermal energies (including ``After PCM``, ``CIS/TDA``, ``TD-HF/TD-DFT``, and ``ThermoInterface`` recalculation), computes reorganization energies (:math:`\lambda_D`, :math:`\lambda_A`, :math:`\lambda`), driving force (:math:`\Delta G`), and symmetric/asymmetric activation barriers
     - ``marcus_io.h/.cpp``: Manages ``<project>_step_1/`` and ``<project>_step_2/`` directories, checkpoint/input manifests, and formatted barrier reports
     - ``marcus_auto.h/.cpp``: Automatic workflow (``run_automatic``) executing Step 1 and Step 2 Gaussian jobs sequentially inside a cluster allocation
+
+**Universal File I/O Submodule (utilities/file_io.h/.cpp)**
+    - Shared zero-overhead file reading and streaming primitives used by ``qc_extractor``, ``coord_extractor``, ``high_level_energy``, and ``job_checker``
+    - Reuses ``thread_local`` 128 KB buffers and compiles callbacks inline with zero ``std::function`` overhead
+    - Recommended API selection for new modules:
+
+      .. list-table::
+         :header-rows: 1
+         :widths: 45 55
+
+         * - Use Case
+           - Recommended ``Utils::`` API
+         * - Last *N* lines (status, error, termination)
+           - ``Utils::read_tail_lines`` / ``Utils::read_tail_from_stream``
+         * - Full-log single-pass line extraction (energies, thermo)
+           - ``Utils::stream_lines_forward``
+         * - Latest block near EOF (geometries, final frequencies)
+           - ``Utils::stream_line_chunks_backward``
+         * - Boolean substring presence anywhere in file
+           - ``Utils::file_contains_pattern_backward``
+         * - Small file loaded completely (``.xyz``, ``.inp``, config)
+           - ``Utils::read_file_unified(..., FileReadMode::FULL)``
 
 Key Design Principles
 ---------------------

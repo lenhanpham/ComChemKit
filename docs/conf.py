@@ -7,16 +7,43 @@
 # -- Path setup --------------------------------------------------------------
 
 import os
+import re
 import sys
 sys.path.insert(0, os.path.abspath('../src'))
+
+
+def _read_version_from_header():
+    """Read COMCHEMKIT_MAJOR/MINOR/PATCH from src/utilities/version.h (single source of truth)."""
+    header_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'src', 'utilities', 'version.h'))
+    with open(header_path, 'r', encoding='utf-8') as f:
+        text = f.read()
+
+    major = re.search(r'^\s*#define\s+COMCHEMKIT_MAJOR\s+(\d+)', text, re.MULTILINE)
+    minor = re.search(r'^\s*#define\s+COMCHEMKIT_MINOR\s+(\d+)', text, re.MULTILINE)
+    patch = re.search(r'^\s*#define\s+COMCHEMKIT_PATCH\s+(\d+)', text, re.MULTILINE)
+    if major and minor and patch:
+        return f"{major.group(1)}.{minor.group(1)}.{patch.group(1)}"
+
+    fallback = re.search(r'^\s*#define\s+COMCHEMKIT_STRING\s+"v?([^"]+)"', text, re.MULTILINE)
+    if fallback:
+        return fallback.group(1)
+
+    raise RuntimeError(f"Could not parse ComChemKit version from {header_path}")
+
 
 # -- Project information -----------------------------------------------------
 
 project = 'ComChemKit'
 copyright = '2026, Le Nhan Pham'
 author = 'Le Nhan Pham'
-release = '0.1.7'
-version = '0.1.7'
+version = _read_version_from_header()
+release = version
+
+# Substitutions available in all .rst files (e.g. |version_tag| -> v0.1.8)
+rst_epilog = f"""
+.. |version_tag| replace:: v{version}
+.. |version_tag_bold| replace:: **v{version}**
+"""
 
 # -- General configuration ---------------------------------------------------
 
@@ -45,8 +72,9 @@ exhale_args = {
     "rootFileTitle": "ComChemKit API",
     "doxygenStripFromPath": os.path.abspath("../src"),
     "exhaleExecutesDoxygen": True,
-    "exhaleDoxygenStdin": """
+    "exhaleDoxygenStdin": f"""
         PROJECT_NAME = "ComChemKit"
+        PROJECT_NUMBER = "v{version}"
         INPUT = ../src
         FILE_PATTERNS = *.cpp *.hpp *.h *.cxx *.cc
         RECURSIVE = YES

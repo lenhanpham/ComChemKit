@@ -27,7 +27,9 @@
 #ifndef HIGH_LEVEL_ENERGY_H
 #define HIGH_LEVEL_ENERGY_H
 
-#include "extraction/qc_extractor.h"
+#include "core/file_discovery.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include <atomic>
 #include <chrono>
 #include <memory>

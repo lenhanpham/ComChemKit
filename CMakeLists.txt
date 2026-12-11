@@ -22,8 +22,22 @@ if(NOT CMAKE_CXX_COMPILER)
     endif()
 endif()
 
+# Read version directly from src/utilities/version.h (single source of truth)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/utilities/version.h" _VERSION_HEADER)
+string(REGEX MATCH "#define[ \t]+COMCHEMKIT_MAJOR[ \t]+([0-9]+)" _ "${_VERSION_HEADER}")
+set(_CCK_MAJOR "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+COMCHEMKIT_MINOR[ \t]+([0-9]+)" _ "${_VERSION_HEADER}")
+set(_CCK_MINOR "${CMAKE_MATCH_1}")
+string(REGEX MATCH "#define[ \t]+COMCHEMKIT_PATCH[ \t]+([0-9]+)" _ "${_VERSION_HEADER}")
+set(_CCK_PATCH "${CMAKE_MATCH_1}")
+set(COMCHEMKIT_PROJECT_VERSION "${_CCK_MAJOR}.${_CCK_MINOR}.${_CCK_PATCH}")
+unset(_VERSION_HEADER)
+unset(_CCK_MAJOR)
+unset(_CCK_MINOR)
+unset(_CCK_PATCH)
+
 project(ComChemKit
-    VERSION 0.000.7
+    VERSION ${COMCHEMKIT_PROJECT_VERSION}
     DESCRIPTION "High-performance Computational Kit"
     LANGUAGES CXX
 )
@@ -56,10 +70,13 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 # Define source files
 set(SOURCES
     src/main.cpp
-    src/commands/signal_handler.cpp
+    src/core/signal_handler.cpp
+    src/core/job_scheduler.cpp
+    src/core/resource_manager.cpp
+    src/core/file_discovery.cpp
     src/extraction/qc_extractor.cpp
-    src/job_management/job_scheduler.cpp
     src/commands/command_system.cpp
+    src/commands/command_helpers.cpp
     src/job_management/job_checker.cpp
     src/utilities/config_manager.cpp
     src/high_level/high_level_energy.cpp
@@ -67,6 +84,7 @@ set(SOURCES
     src/utilities/metadata.cpp
     src/input_gen/parameter_parser.cpp
     src/utilities/utils.cpp
+    src/utilities/file_io.cpp
     src/ui/interactive_mode.cpp
     src/input_gen/create_input.cpp
     src/ui/help_utils.cpp
@@ -116,10 +134,13 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 
 set(HEADERS
-    src/commands/signal_handler.h
+    src/core/signal_handler.h
+    src/core/job_scheduler.h
+    src/core/resource_manager.h
+    src/core/file_discovery.h
     src/extraction/qc_extractor.h
-    src/job_management/job_scheduler.h
     src/commands/command_system.h
+    src/commands/command_helpers.h
     src/job_management/job_checker.h
     src/utilities/config_manager.h
     src/high_level/high_level_energy.h
@@ -127,6 +148,7 @@ set(HEADERS
     src/utilities/metadata.h
     src/input_gen/parameter_parser.h
     src/utilities/utils.h
+    src/utilities/file_io.h
     src/utilities/version.h
     src/ui/interactive_mode.h
     src/input_gen/create_input.h
@@ -310,6 +332,33 @@ install(FILES
 
 # Testing configuration
 enable_testing()
+
+# Native C++ unit tests for utilities/file_io
+add_executable(test_file_io
+    tests/utilities/test_file_io.cpp
+    src/utilities/file_io.cpp
+)
+target_include_directories(test_file_io PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(ENABLE_ASAN AND NOT MSVC)
+    target_compile_options(test_file_io PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_file_io PRIVATE -fsanitize=address)
+endif()
+add_test(NAME file_io COMMAND test_file_io)
+
+# Native C++ unit tests for core runtime layer
+add_executable(test_core
+    tests/core/test_core.cpp
+    src/core/signal_handler.cpp
+    src/core/job_scheduler.cpp
+    src/core/resource_manager.cpp
+    src/core/file_discovery.cpp
+)
+target_include_directories(test_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(ENABLE_ASAN AND NOT MSVC)
+    target_compile_options(test_core PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+    target_link_options(test_core PRIVATE -fsanitize=address)
+endif()
+add_test(NAME core COMMAND test_core)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME marcus_report

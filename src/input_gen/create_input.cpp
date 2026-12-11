@@ -23,8 +23,6 @@
 #include <vector>
 
 // External global for shutdown
-extern std::atomic<bool> g_shutdown_requested;
-
 CreateInput::CreateInput(std::shared_ptr<ProcessingContext> ctx, bool quiet)
     : context(ctx), quiet_mode(quiet), calc_type_(CalculationType::SP), functional_("UwB97XD"), basis_("Def2SVPP"),
       large_basis_(""), solvent_(""), solvent_model_("smd"), solvent_extra_(""), print_level_(""), extra_keywords_(""), charge_(0),
@@ -1509,52 +1507,40 @@ std::string CreateInput::parseExtraKeywords(const std::string& keywords_str)
         return "";
     }
 
+    auto trim = [](std::string& s) {
+        s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](unsigned char ch) { return !std::isspace(ch); }));
+        s.erase(std::find_if(s.rbegin(), s.rend(), [](unsigned char ch) { return !std::isspace(ch); }).base(),
+                s.end());
+    };
+
+    std::string cleaned_str = keywords_str;
+    trim(cleaned_str);
+
     std::vector<std::string> keywords;
-    std::string              cleaned_str = keywords_str;
-
-    // Remove leading/trailing whitespace
-    cleaned_str.erase(cleaned_str.begin(), std::find_if(cleaned_str.begin(), cleaned_str.end(), [](unsigned char ch) {
-                          return !std::isspace(ch);
-                      }));
-    cleaned_str.erase(std::find_if(cleaned_str.rbegin(),
-                                   cleaned_str.rend(),
-                                   [](unsigned char ch) {
-                                       return !std::isspace(ch);
-                                   })
-                          .base(),
-                      cleaned_str.end());
-
-    // Split by delimiters: spaces, commas, semicolons
-    std::stringstream ss(cleaned_str);
-    std::string       token;
-    while (std::getline(ss, token, ' ') || std::getline(ss, token, ',') || std::getline(ss, token, ';'))
+    std::string              token;
+    for (char ch : cleaned_str)
     {
-        // Trim whitespace from token
-        token.erase(token.begin(), std::find_if(token.begin(), token.end(), [](unsigned char ch) {
-                        return !std::isspace(ch);
-                    }));
-        token.erase(std::find_if(token.rbegin(),
-                                 token.rend(),
-                                 [](unsigned char ch) {
-                                     return !std::isspace(ch);
-                                 })
-                        .base(),
-                    token.end());
-
-        // Skip empty tokens
-        if (!token.empty())
+        if (ch == ' ' || ch == '|' || ch == ';')
         {
-            keywords.push_back(token);
+            trim(token);
+            if (!token.empty())
+            {
+                keywords.push_back(std::move(token));
+                token.clear();
+            }
+        }
+        else
+        {
+            token += ch;
         }
     }
 
-    // If no delimiters found, treat the whole string as one keyword
-    if (keywords.empty() && !cleaned_str.empty())
+    trim(token);
+    if (!token.empty())
     {
-        keywords.push_back(cleaned_str);
+        keywords.push_back(std::move(token));
     }
 
-    // Join keywords with single spaces
     std::string result;
     for (size_t i = 0; i < keywords.size(); ++i)
     {

@@ -21,8 +21,9 @@
  * - Copyright and author information
  * - Repository URL for source code
  *
- * @note When updating version numbers, ensure CMakeLists.txt PROJECT(VERSION)
- *       is also updated to maintain consistency across build systems
+ * @note `src/utilities/version.h` is the single source of truth for ComChemKit's
+ *       version number. `CMakeLists.txt` and `docs/conf.py` parse `COMCHEMKIT_MAJOR`,
+ *       `COMCHEMKIT_MINOR`, and `COMCHEMKIT_PATCH` from this header automatically.
  */
 
 #ifndef VERSION_H
@@ -51,7 +52,7 @@
  * Incremented when backward-compatible functionality is added.
  * New features that don't break existing usage.
  */
-#define COMCHEMKIT_MINOR 0
+#define COMCHEMKIT_MINOR 1
 
 /**
  * @brief Patch version number
@@ -59,15 +60,21 @@
  * Incremented for backward-compatible bug fixes.
  * No new features, only corrections to existing functionality.
  */
-#define COMCHEMKIT_PATCH 0
+#define COMCHEMKIT_PATCH 8
+
+/// @cond INTERNAL
+#define COMCHEMKIT_STR_HELPER(x) #x
+#define COMCHEMKIT_STR(x) COMCHEMKIT_STR_HELPER(x)
+/// @endcond
 
 /**
- * @brief Complete version string
+ * @brief Complete version string derived automatically from MAJOR.MINOR.PATCH
  *
  * Human-readable version string combining all version components.
  * Format: "vMAJOR.MINOR.PATCH"
  */
-#define COMCHEMKIT_STRING "v0.1.7"
+#define COMCHEMKIT_STRING \
+    "v" COMCHEMKIT_STR(COMCHEMKIT_MAJOR) "." COMCHEMKIT_STR(COMCHEMKIT_MINOR) "." COMCHEMKIT_STR(COMCHEMKIT_PATCH)
 
 /** @} */  // end of VersionConstants group
 

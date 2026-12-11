@@ -2,7 +2,7 @@
 #define MARCUS_AUTO_H
 
 #include "marcus/marcus_types.h"
-#include "job_management/job_scheduler.h"
+#include "core/job_scheduler.h"
 #include <string>
 
 namespace Marcus {

@@ -6,6 +6,7 @@
  */
 
 #include "thermo/thermo.h"
+#include "core/signal_handler.h"
 #include "thermo/chemsys.h"
 #include "thermo/util.h"
 #include <filesystem>
@@ -685,6 +686,13 @@ namespace ThermoInterface
         }
 
         for (const auto& file : files) {
+            if (Core::is_shutdown_requested()) {
+                result.success = false;
+                result.error_message += "Interrupted by shutdown signal\n";
+                result.exit_code = 130;
+                break;
+            }
+
             ThermoSettings file_settings = settings;
             file_settings.input_file = file;
             

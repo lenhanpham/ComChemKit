@@ -13,6 +13,7 @@
 
 #include "extraction/coord_extractor.h"
 #include "job_management/job_checker.h"
+#include "utilities/file_io.h"
 #include "utilities/utils.h"
 #include <algorithm>
 #include <atomic>
@@ -35,19 +36,8 @@
 #include <unordered_set>
 #include <vector>
 
-extern std::atomic<bool> g_shutdown_requested;
-
 namespace
 {
-    /// Backward scan chunk size (128 KB).
-    constexpr size_t BACKWARD_CHUNK_BYTES = 128 * 1024;
-
-    /// Overlap across chunk boundaries so orientation headers are never split.
-    constexpr size_t CHUNK_OVERLAP_BYTES = 64;
-
-    /// Initial tail window for 10-line status detection (4 KB holds ~55 Gaussian lines).
-    constexpr std::streamoff STATUS_TAIL_BYTES = 4096;
-
     /// Number of trailing lines checked for "Normal termination of Gaussian".
     constexpr size_t STATUS_TAIL_LINES = 10;
 
@@ -160,74 +150,13 @@ namespace
     }
 
     /**
-     * @brief Extract the last `max_lines` lines from a trailing byte window.
-     */
-    bool slice_last_n_lines(std::string_view  window,
-                            bool              is_complete_file,
-                            size_t            max_lines,
-                            std::string_view& out_slice) noexcept
-    {
-        if (window.empty())
-        {
-            out_slice = window;
-            return true;
-        }
-        std::string_view trimmed = window;
-        if (trimmed.back() == '\n')
-        {
-            trimmed.remove_suffix(1);
-        }
-        size_t lines_found = 0;
-        size_t pos         = trimmed.size();
-        while (pos > 0)
-        {
-            --pos;
-            if (trimmed[pos] == '\n')
-            {
-                if (++lines_found == max_lines)
-                {
-                    ++pos;
-                    out_slice = window.substr(pos);
-                    return true;
-                }
-            }
-        }
-        if (is_complete_file)
-        {
-            out_slice = window;
-            return true;
-        }
-        return false;
-    }
-
-    /**
      * @brief Determine completion status from the last 10 lines of an already-open binary stream.
      */
-    JobStatus detect_status_from_open_file(std::ifstream&     file,
-                                           std::streamoff     file_size,
-                                           const std::string& log_file)
+    JobStatus detect_status_from_open_file(std::ifstream& file, std::streamoff file_size)
     {
-        char                 tail_buf[STATUS_TAIL_BYTES];
-        const std::streamoff tail_len    = std::min<std::streamoff>(file_size, STATUS_TAIL_BYTES);
-        const std::streamoff tail_offset = file_size - tail_len;
-
-        file.clear();
-        file.seekg(tail_offset, std::ios::beg);
-        file.read(tail_buf, tail_len);
-        const auto got = static_cast<size_t>(file.gcount());
-
-        std::string_view tail_slice;
-        if (slice_last_n_lines(std::string_view(tail_buf, got), tail_offset == 0, STATUS_TAIL_LINES, tail_slice))
-        {
-            return (tail_slice.find("Normal termination of Gaussian") != std::string_view::npos)
-                       ? JobStatus::COMPLETED
-                       : JobStatus::RUNNING;
-        }
-
-        // Rare fallback when 10 lines exceed 4 KB
-        const std::string fallback = Utils::read_file_unified(log_file, FileReadMode::TAIL, STATUS_TAIL_LINES);
-        return (fallback.find("Normal termination of Gaussian") != std::string::npos) ? JobStatus::COMPLETED
-                                                                                     : JobStatus::RUNNING;
+        const std::string tail = Utils::read_tail_from_stream(file, file_size, STATUS_TAIL_LINES);
+        return (tail.find("Normal termination of Gaussian") != std::string::npos) ? JobStatus::COMPLETED
+                                                                                  : JobStatus::RUNNING;
     }
 
     /**
@@ -459,91 +388,74 @@ CoordExtractor::extract_from_file(const std::string&                     log_fil
         }
 
         // 1. Determine job status from the last 10 lines (no second file open)
-        const JobStatus status = detect_status_from_open_file(file, file_size, log_file);
+        const JobStatus status = detect_status_from_open_file(file, file_size);
 
-        // 2. Scan backward from EOF in 128 KB chunks for the last complete orientation block.
-        //    Matches either "Standard orientation:" or "Input orientation:" (supporting NoSymm
-        //    logs without falling back to a full-file read). If the very last block is truncated
-        //    (e.g. a running job caught mid-write), continues backward to the previous complete block.
-        thread_local std::vector<char> chunk_buf(BACKWARD_CHUNK_BYTES + CHUNK_OVERLAP_BYTES);
-        if (chunk_buf.size() < BACKWARD_CHUNK_BYTES + CHUNK_OVERLAP_BYTES)
-        {
-            chunk_buf.resize(BACKWARD_CHUNK_BYTES + CHUNK_OVERLAP_BYTES);
-        }
-
+        // 2. Scan backward from EOF in 128 KB line-aligned chunks via Utils::stream_line_chunks_backward
+        //    for the last complete orientation block ("Standard orientation:" or "Input orientation:").
+        //    If the very last block is truncated (e.g. a running job caught mid-write), continues
+        //    backward to the previous complete block.
         std::vector<AtomCoord> atoms;
         bool                   found_complete = false;
+        bool                   interrupted    = false;
         std::string            last_parse_err = "No orientation section found";
 
-        std::streamoff chunk_end = file_size;
-        while (chunk_end > 0 && !found_complete)
-        {
-            if (g_shutdown_requested.load(std::memory_order_relaxed))
-            {
-                error_msg = "Interrupted by shutdown signal";
-                return {false, JobStatus::UNKNOWN};
-            }
-
-            const std::streamoff chunk_start =
-                std::max<std::streamoff>(0, chunk_end - static_cast<std::streamoff>(BACKWARD_CHUNK_BYTES));
-            const std::streamoff window_end =
-                std::min<std::streamoff>(file_size, chunk_end + static_cast<std::streamoff>(CHUNK_OVERLAP_BYTES));
-            const auto read_len = static_cast<size_t>(window_end - chunk_start);
-
-            file.clear();
-            file.seekg(chunk_start, std::ios::beg);
-            file.read(chunk_buf.data(), static_cast<std::streamsize>(read_len));
-            const auto got = static_cast<size_t>(file.gcount());
-            if (got == 0)
-            {
-                break;
-            }
-
-            const std::string_view window(chunk_buf.data(), got);
-            size_t                 search_end = window.size();
-
-            while (true)
-            {
-                const size_t pos_std = window.rfind("Standard orientation:", search_end);
-                const size_t pos_inp = window.rfind("Input orientation:", search_end);
-
-                size_t found_pos = std::string_view::npos;
-                if (pos_std != std::string_view::npos && pos_inp != std::string_view::npos)
+        Utils::stream_line_chunks_backward(
+            file, file_size, [&](std::string_view window, std::streamoff window_offset) -> bool {
+                if (g_shutdown_requested.load(std::memory_order_relaxed))
                 {
-                    found_pos = std::max(pos_std, pos_inp);
-                }
-                else if (pos_std != std::string_view::npos)
-                {
-                    found_pos = pos_std;
-                }
-                else
-                {
-                    found_pos = pos_inp;
+                    interrupted = true;
+                    return false;
                 }
 
-                if (found_pos == std::string_view::npos)
+                size_t search_end = window.size();
+                while (true)
                 {
-                    break;
+                    const size_t pos_std = window.rfind("Standard orientation:", search_end);
+                    const size_t pos_inp = window.rfind("Input orientation:", search_end);
+
+                    size_t found_pos = std::string_view::npos;
+                    if (pos_std != std::string_view::npos && pos_inp != std::string_view::npos)
+                    {
+                        found_pos = std::max(pos_std, pos_inp);
+                    }
+                    else if (pos_std != std::string_view::npos)
+                    {
+                        found_pos = pos_std;
+                    }
+                    else
+                    {
+                        found_pos = pos_inp;
+                    }
+
+                    if (found_pos == std::string_view::npos)
+                    {
+                        break;
+                    }
+
+                    const std::streamoff header_abs_offset = window_offset + static_cast<std::streamoff>(found_pos);
+                    if (try_parse_orientation_at(file, header_abs_offset, atoms, last_parse_err))
+                    {
+                        found_complete = true;
+                        return false;  // Stop streaming immediately
+                    }
+
+                    if (found_pos == 0)
+                    {
+                        break;
+                    }
+                    search_end = found_pos - 1;
                 }
 
-                const std::streamoff header_abs_offset = chunk_start + static_cast<std::streamoff>(found_pos);
-                if (try_parse_orientation_at(file, header_abs_offset, atoms, last_parse_err))
-                {
-                    found_complete = true;
-                    break;
-                }
-
-                if (found_pos == 0)
-                {
-                    break;
-                }
-                search_end = found_pos - 1;
-            }
-
-            chunk_end = chunk_start;
-        }
+                return true;
+            });
 
         file.close();
+
+        if (interrupted)
+        {
+            error_msg = "Interrupted by shutdown signal";
+            return {false, JobStatus::UNKNOWN};
+        }
 
         if (!found_complete || atoms.empty())
         {

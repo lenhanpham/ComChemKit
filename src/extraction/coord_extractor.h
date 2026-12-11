@@ -1,7 +1,8 @@
 #ifndef COORD_EXTRACTOR_H
 #define COORD_EXTRACTOR_H
 
-#include "extraction/qc_extractor.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include "job_management/job_checker.h"
 #include <memory>
 #include <string>

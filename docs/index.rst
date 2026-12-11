@@ -121,7 +121,7 @@ ComChemKit is released under the MIT License. See the LICENSE file for details.
 Version Information
 ===================
 
-Current Version: **v0.1.7**
+Current Version: |version_tag_bold|
 
 - **v0.000.1**: Initial release featuring parallel data extraction, computational chemistry input generation, and thermo module for multi-program thermodynamic calculations
 - **v0.000.2**: Updated version with new calculation types and improvements in create input functionality
@@ -138,5 +138,6 @@ Current Version: **v0.1.7**
 - **v0.1.5**: Fixed bugs in the module rmsd  
 - **v0.1.6**: Support single electron transfer and energy transfer barrier calculations using four-point methods  
 - **v0.1.7**: Enchance the performance of high_level module 
+- **v0.1.8**: Enchance the performance of all other modules 
 .. note::
-    This documentation is for ComChemKit v0.1.7. For older versions, please refer to the archived documentation.
+    This documentation is for ComChemKit |version_tag|. For older versions, please refer to the archived documentation.

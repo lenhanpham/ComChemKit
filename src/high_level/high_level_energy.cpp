@@ -9,8 +9,11 @@
  */
 
 #include "high_level/high_level_energy.h"
-#include "extraction/qc_extractor.h"
+#include "core/file_discovery.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include "thermo/thermo.h"
+#include "utilities/file_io.h"
 #include "utilities/metadata.h"
 #include "utilities/utils.h"
 #include <algorithm>
@@ -40,8 +43,6 @@
     #include <execution>
 #endif
 
-extern std::atomic<bool> g_shutdown_requested;
-
 #ifdef _WIN32
     #define WIN32_LEAN_AND_MEAN
     #include <windows.h>
@@ -52,12 +53,6 @@ extern std::atomic<bool> g_shutdown_requested;
 
 namespace
 {
-    /// Per-thread sequential read chunk size (128 KB minimizes read() syscalls while staying L2-resident).
-    constexpr size_t STREAM_CHUNK_BYTES = 128 * 1024;
-
-    /// Backward read window for EOF status extraction on multi-chunk files (4 KB holds ~55 Gaussian lines).
-    constexpr std::streamoff TAIL_WINDOW_BYTES = 4096;
-
     /// Number of trailing lines inspected for job termination status.
     constexpr size_t STATUS_TAIL_LINES = 10;
 
@@ -299,57 +294,7 @@ namespace
     }
 
     /**
-     * @brief Extract the last `max_lines` lines from a raw byte window.
-     *
-     * @param window Trailing bytes of the file.
-     * @param is_complete_file True if `window` starts at byte 0 of the file.
-     * @param max_lines Desired number of trailing lines.
-     * @param out_slice Receives the slice spanning the last `max_lines` lines.
-     * @return true if `window` contained all `max_lines` lines (or the entire file).
-     */
-    bool slice_last_n_lines(std::string_view  window,
-                            bool              is_complete_file,
-                            size_t            max_lines,
-                            std::string_view& out_slice) noexcept
-    {
-        if (window.empty())
-        {
-            out_slice = window;
-            return true;
-        }
-
-        std::string_view trimmed = window;
-        if (trimmed.back() == '\n')
-        {
-            trimmed.remove_suffix(1);
-        }
-
-        size_t lines_found = 0;
-        size_t pos         = trimmed.size();
-        while (pos > 0)
-        {
-            --pos;
-            if (trimmed[pos] == '\n')
-            {
-                if (++lines_found == max_lines)
-                {
-                    ++pos;
-                    out_slice = window.substr(pos);
-                    return true;
-                }
-            }
-        }
-
-        if (is_complete_file)
-        {
-            out_slice = window;
-            return true;
-        }
-        return false;
-    }
-
-    /**
-     * @brief Stream a file sequentially in 128 KB chunks and invoke `on_line(std::string_view)` per line.
+     * @brief Stream a file sequentially in 128 KB chunks via Utils::stream_lines_forward().
      *
      * Coordinates file handles via `ProcessingContext::file_manager`, tracks only the
      * actual 128 KB stream buffer in `MemoryMonitor`, and optionally extracts the
@@ -442,129 +387,29 @@ namespace
 
         std::shared_ptr<MemoryMonitor> mem_mon =
             (has_context && context) ? context->memory_monitor : nullptr;
-        if (mem_mon && !mem_mon->can_allocate(STREAM_CHUNK_BYTES))
+        if (mem_mon && !mem_mon->can_allocate(Utils::DEFAULT_STREAM_CHUNK_BYTES))
         {
             throw std::runtime_error("Insufficient memory to process " + filename);
         }
-        BufferMemoryGuard mem_guard(mem_mon, STREAM_CHUNK_BYTES);
+        BufferMemoryGuard mem_guard(mem_mon, Utils::DEFAULT_STREAM_CHUNK_BYTES);
 
-        thread_local std::vector<char> buf(STREAM_CHUNK_BYTES);
-        if (buf.size() < STREAM_CHUNK_BYTES)
-        {
-            buf.resize(STREAM_CHUNK_BYTES);
-        }
-
-        size_t carry             = 0;
-        size_t chunks_read       = 0;
-        size_t first_chunk_bytes = 0;
-
-        while (bytes_remaining > 0)
-        {
-            if (g_shutdown_requested.load(std::memory_order_relaxed))
-            {
-                throw std::runtime_error("Processing interrupted by shutdown signal");
-            }
-
-            if (carry == buf.size())
-            {
-                buf.resize(buf.size() * 2);
-            }
-
-            const size_t space   = buf.size() - carry;
-            const size_t to_read = std::min(space, bytes_remaining);
-            file.read(buf.data() + carry, static_cast<std::streamsize>(to_read));
-            const auto got = static_cast<size_t>(file.gcount());
-            if (got == 0)
-            {
-                break;
-            }
-
-            bytes_remaining -= got;
-            ++chunks_read;
-            const size_t valid = carry + got;
-            if (chunks_read == 1)
-            {
-                first_chunk_bytes = valid;
-            }
-
-            const char* data       = buf.data();
-            size_t      line_start = 0;
-            while (line_start < valid)
-            {
-                const void* nl_ptr = std::memchr(data + line_start, '\n', valid - line_start);
-                if (!nl_ptr)
+        size_t line_counter = 0;
+        Utils::stream_lines_forward(
+            file,
+            [&](std::string_view line) {
+                if ((++line_counter & 4095U) == 0U && g_shutdown_requested.load(std::memory_order_relaxed))
                 {
-                    break;
+                    throw std::runtime_error("Processing interrupted by shutdown signal");
                 }
-                const size_t nl_pos   = static_cast<size_t>(static_cast<const char*>(nl_ptr) - data);
-                size_t       line_len = nl_pos - line_start;
-                if (line_len > 0 && data[line_start + line_len - 1] == '\r')
-                {
-                    --line_len;
-                }
-                on_line(std::string_view(data + line_start, line_len));
-                line_start = nl_pos + 1;
-            }
-
-            carry = valid - line_start;
-            if (carry > 0 && bytes_remaining > 0 && !file.eof())
-            {
-                std::memmove(buf.data(), data + line_start, carry);
-            }
-            else if (carry > 0)
-            {
-                size_t line_len = carry;
-                if (line_len > 0 && data[line_start + line_len - 1] == '\r')
-                {
-                    --line_len;
-                }
-                on_line(std::string_view(data + line_start, line_len));
-                carry = 0;
-            }
-        }
-
-        if (carry > 0)
-        {
-            size_t line_len = carry;
-            if (line_len > 0 && buf[line_len - 1] == '\r')
-            {
-                --line_len;
-            }
-            on_line(std::string_view(buf.data(), line_len));
-            carry = 0;
-        }
+                on_line(line);
+            },
+            Utils::DEFAULT_STREAM_CHUNK_BYTES,
+            bytes_remaining);
 
         if (out_tail_status)
         {
-            std::string_view tail_slice;
-            if (chunks_read == 1 &&
-                slice_last_n_lines(
-                    std::string_view(buf.data(), first_chunk_bytes), true, STATUS_TAIL_LINES, tail_slice))
-            {
-                *out_tail_status = evaluate_status_from_tail_lines(tail_slice);
-            }
-            else
-            {
-                const std::streamoff tail_len    = std::min<std::streamoff>(raw_size, TAIL_WINDOW_BYTES);
-                const std::streamoff tail_offset = raw_size - tail_len;
-                file.clear();
-                file.seekg(tail_offset, std::ios::beg);
-                file.read(buf.data(), tail_len);
-                const auto got_tail = static_cast<size_t>(file.gcount());
-
-                if (slice_last_n_lines(
-                        std::string_view(buf.data(), got_tail), tail_offset == 0, STATUS_TAIL_LINES, tail_slice))
-                {
-                    *out_tail_status = evaluate_status_from_tail_lines(tail_slice);
-                }
-                else
-                {
-                    file.close();
-                    const std::string fallback_tail =
-                        Utils::read_file_unified(filename, FileReadMode::TAIL, STATUS_TAIL_LINES);
-                    *out_tail_status = evaluate_status_from_tail_lines(fallback_tail);
-                }
-            }
+            const std::string tail_content = Utils::read_tail_from_stream(file, raw_size, STATUS_TAIL_LINES);
+            *out_tail_status               = evaluate_status_from_tail_lines(tail_content);
         }
 
         return true;
@@ -1837,7 +1682,7 @@ std::string HighLevelEnergyCalculator::read_file_tail(const std::string& filenam
     {
         return "";
     }
-    return Utils::read_file_unified(filename, FileReadMode::TAIL, static_cast<size_t>(lines));
+    return Utils::read_tail_lines(filename, static_cast<size_t>(lines));
 }
 
 // =============================================================================

@@ -1,6 +1,6 @@
 #include "commands/extract_command.h"
+#include "core/signal_handler.h"
 #include "ui/help_utils.h"
-#include "commands/signal_handler.h"
 #include "utilities/config_manager.h"
 #include "extraction/qc_extractor.h"
 #include <fstream>
@@ -12,8 +12,6 @@
 #include <filesystem>
 #include <atomic>
 #include <memory>
-
-extern std::atomic<bool> g_shutdown_requested;
 
 extern ConfigManager g_config_manager;
 

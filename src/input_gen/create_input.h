@@ -11,7 +11,8 @@
 #ifndef CREATE_INPUT_H
 #define CREATE_INPUT_H
 
-#include "extraction/qc_extractor.h"
+#include "core/resource_manager.h"
+#include "core/signal_handler.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -373,6 +374,13 @@ public:
      */
     void print_summary(const CreateSummary& summary, const std::string& operation);
 
+    /**
+     * @brief Parse extra route keywords separated by spaces, pipes ('|'), or semicolons (';')
+     * @param keywords_str Raw keywords string from parameter file or CLI
+     * @return Normalized keywords string joined with single spaces
+     */
+    static std::string parseExtraKeywords(const std::string& keywords_str);
+
 private:
     std::shared_ptr<ProcessingContext> context;     ///< Processing context
     bool                               quiet_mode;  ///< Quiet mode flag
@@ -553,12 +561,6 @@ private:
      */
     void log_error(const std::string& error);
 
-    /**
-     * @brief Parse extra keywords string to handle multiple keywords separated by delimiters
-     * @param keywords_str Raw keywords string from parameter file
-     * @return Parsed keywords string with single spaces between keywords
-     */
-    std::string parseExtraKeywords(const std::string& keywords_str);
     std::vector<std::string> parseOptionsList(const std::string& raw) const;
     bool optionsContainRestart(const std::vector<std::string>& opts) const;
     std::string buildOptExtra() const;

@@ -1,6 +1,7 @@
 #include "commands/high_level_command.h"
 #include "ui/help_utils.h"
-#include "commands/signal_handler.h"
+#include "commands/command_helpers.h"
+#include "core/signal_handler.h"
 #include "utilities/config_manager.h"
 #include "high_level/high_level_energy.h"
 #include <chrono>
@@ -16,7 +17,6 @@
 #include <atomic>
 #include <memory>
 
-extern std::atomic<bool> g_shutdown_requested;
 
 extern ConfigManager g_config_manager;
 
@@ -551,11 +551,7 @@ int HighLevelCommand::execute_kj(const CommandContext& context)
                 const auto                          end_time = std::chrono::high_resolution_clock::now();
                 const std::chrono::duration<double> duration = end_time - start_time;
                 std::cout << "\nResults saved to: " << output_filename << std::endl;
-                std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << duration.count()
-                          << " seconds" << std::endl;
-
-                auto peak_memory = processing_context->memory_monitor->get_peak_usage();
-                std::cout << "Peak memory usage: " << formatMemorySize(peak_memory) << std::endl;
+                CommandHelpers::print_completion_footer(*processing_context, duration.count(), context.quiet);
             }
         }
         else
@@ -742,11 +738,7 @@ int HighLevelCommand::execute_au(const CommandContext& context)
                 const auto                          end_time = std::chrono::high_resolution_clock::now();
                 const std::chrono::duration<double> duration = end_time - start_time;
                 std::cout << "\nResults saved to: " << output_filename << std::endl;
-                std::cout << "Total execution time: " << std::fixed << std::setprecision(3) << duration.count()
-                          << " seconds" << std::endl;
-
-                auto peak_memory = processing_context->memory_monitor->get_peak_usage();
-                std::cout << "Peak memory usage: " << formatMemorySize(peak_memory) << std::endl;
+                CommandHelpers::print_completion_footer(*processing_context, duration.count(), context.quiet);
             }
         }
         else
