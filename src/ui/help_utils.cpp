@@ -63,6 +63,9 @@ namespace HelpUtils
         std::cout << "\nOptions:\n";
         std::cout << "  -h, --help        Show this help message\n";
         std::cout << "  -v, --version     Show version information\n";
+#ifdef _WIN32
+        std::cout << "  --interactive     Launch interactive mode (Windows)\n";
+#endif
         std::cout << "  --config-help     Show configuration file help\n";
         std::cout << "  --create-config   Create a default configuration file\n";
         std::cout << "  --show-config     Show current configuration settings\n";

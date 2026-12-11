@@ -57,7 +57,7 @@ ComChemKit supports the following commands:
 +------------------+--------------------------------------------------+
 | ``marcus``       | Marcus barrier calculations (OSET / EnT)         |
 +------------------+--------------------------------------------------+
-| ``interactive``  | Launch interactive mode (Windows)                |
+| ``--interactive``| Launch interactive mode (Windows option)         |
 +------------------+--------------------------------------------------+
 
 Core Commands

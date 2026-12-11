@@ -791,6 +791,47 @@ private:
 #endif
 
 /**
+ * @brief Detect whether the process owns a standalone console window (Windows double-click)
+ * @return true when sole console process on Windows, false otherwise
+ */
+bool is_standalone_console()
+{
+#ifdef _WIN32
+    DWORD pids[2];
+    DWORD count = GetConsoleProcessList(pids, 2);
+    return (count == 1);
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Print the welcome banner shown when entering interactive mode
+ */
+void print_interactive_welcome()
+{
+    std::cout << std::endl;
+    std::cout << "==================================================" << std::endl;
+    std::cout << ComChemKit::get_version_info() << std::endl;
+    std::cout << "==================================================" << std::endl;
+    std::cout << std::endl;
+
+    std::cout << "Welcome to CCK interactive mode!" << std::endl;
+    std::cout << std::endl;
+    std::cout << "This tool helps you play with computational chemistry using Gaussian:" << std::endl;
+    std::cout << "> High-performance multi-threaded extraction of thermodynamic data and energy components"
+              << std::endl;
+    std::cout << "> Job status checking and error detection" << std::endl;
+    std::cout << "> High-level theory Gibbs free energy calculations with thermal corrections " << std::endl;
+    std::cout << "> Coordinate extraction and Gaussian input file generation" << std::endl;
+    std::cout << std::endl;
+    std::cout << "For help and available commands, type 'help' in interactive mode." << std::endl;
+    std::cout << "Type 'help <command>' for command-specific help, e.g. 'help ci' for input creation." << std::endl;
+    std::cout << "To exit, type 'exit' or 'quit'." << std::endl;
+    std::cout << std::endl;
+}
+
+/**
  * @brief Enhanced interactive command loop with TAB completion for Windows
  * @return Exit code when the interactive loop terminates
  */
@@ -846,9 +887,12 @@ int run_interactive_loop()
         {
             std::cout << "Exiting ComChemKit. Goodbye!" << std::endl;
 #ifdef _WIN32
-            std::cout << std::endl << "Press Enter to exit..." << std::endl;
-            std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-            std::cin.get();
+            if (is_standalone_console())
+            {
+                std::cout << std::endl << "Press Enter to exit..." << std::endl;
+                std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+                std::cin.get();
+            }
 #endif
             return 0;
         }

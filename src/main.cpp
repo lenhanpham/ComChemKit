@@ -129,32 +129,14 @@ int main(int argc, char* argv[])
         if (no_arguments)
         {
 #ifdef _WIN32
-            // On Windows, no arguments means double-clicked - show intro and enter interactive mode
-            std::cout << std::endl;
-            std::cout << "==================================================" << std::endl;
-            std::cout << ComChemKit::get_version_info() << std::endl;
-            std::cout << "==================================================" << std::endl;
-            std::cout << std::endl;
-
-            std::cout << "Welcome to CCK interactive mode!" << std::endl;
-            std::cout << std::endl;
-            std::cout << "This tool helps you play with computational chemistry using Gaussian:" << std::endl;
-            std::cout << "> High-performance multi-threaded extraction of thermodynamic data and energy components"
-                      << std::endl;
-            std::cout << "> Job status checking and error detection" << std::endl;
-            std::cout << "> High-level theory Gibbs free energy calculations with thermal corrections " << std::endl;
-            std::cout << "> Coordinate extraction and Gaussian input file generation" << std::endl;
-            std::cout << std::endl;
-            std::cout << "For help and available commands, type 'help' in interactive mode." << std::endl;
-            std::cout << "Type 'help <command>' for command-specific help, e.g. 'help ci' for input creation."
-                      << std::endl;
-            std::cout << "To exit, type 'exit' or 'quit'." << std::endl;
-            std::cout << std::endl;
-
-            // Enter interactive mode for Windows users
-            return run_interactive_loop();
-#else
-            // On Linux/macOS, no arguments means run default extract command and exit
+            if (is_standalone_console())
+            {
+                // Double-clicked in Windows Explorer (sole process on its console)
+                print_interactive_welcome();
+                return run_interactive_loop();
+            }
+#endif
+            // Invoked from a terminal with no arguments: run default extract command and exit
             std::cout << "Running default EXTRACT command..." << std::endl;
             CommandContext extract_context = CommandParser::parse(1, argv);
 
@@ -172,12 +154,40 @@ int main(int argc, char* argv[])
             ICommand* cmd = CommandRegistry::get_instance().get_command("extract");
             int extract_result = cmd ? cmd->execute(extract_context) : 1;
 
-            // On Linux, exit immediately after command execution
             return extract_result;
-#endif
         }
         else
         {
+#ifdef _WIN32
+            // Windows-only option: launch interactive mode via `cck --interactive`
+            bool launch_interactive = false;
+            bool has_help_flag      = false;
+            bool has_quiet_flag     = false;
+            for (int i = 1; i < argc; ++i)
+            {
+                std::string arg = argv[i];
+                if (arg == "--interactive")
+                {
+                    launch_interactive = true;
+                }
+                else if (arg == "-h" || arg == "--help")
+                {
+                    has_help_flag = true;
+                }
+                else if (arg == "-q" || arg == "--quiet")
+                {
+                    has_quiet_flag = true;
+                }
+            }
+            if (launch_interactive && !has_help_flag)
+            {
+                if (!has_quiet_flag)
+                {
+                    print_interactive_welcome();
+                }
+                return run_interactive_loop();
+            }
+#endif
             // Parse command and context (will use configuration defaults)
             CommandContext context = CommandParser::parse(argc, argv);
 
