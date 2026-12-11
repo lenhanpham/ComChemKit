@@ -188,7 +188,7 @@ class MarcusReportTests(unittest.TestCase):
                         self.assertRegex(text, r"%Oldchk=[^/\\\\\n]+\.chk")
                     else:
                         self.assertIn("Geom(Check)", text)
-                        self.assertIn(str(self.work / "oset_step_1"), text)
+                        self.assertIn((self.work / "oset_step_1").as_posix(), text.replace("\\", "/"))
                 for path in (self.work / "oset_step_1").glob("*.gau"):
                     self.assertNotRegex(path.read_text(encoding="utf-8").lower(), r"\bscrf\b")
 
@@ -703,7 +703,7 @@ class MarcusReportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         content = (self.work / "oset.log").read_text(encoding="utf-8")
         self.assertIn("E(D-R at D-P) = -292.425283416 (SCF Done)", content)
-        self.assertIn(str(cross.relative_to(self.work)), content)
+        self.assertIn(cross.relative_to(self.work).as_posix(), content.replace("\\", "/"))
 
     def test_asymmetric_mode_and_negative_discriminant(self):
         self.copy_logs()
@@ -995,7 +995,7 @@ class MarcusReportTests(unittest.TestCase):
         self.assertIn("[no usable SCF Done energy] Donor initial at final geometry (cross)", result.stderr)
         self.assertEqual(result.stderr.count("[energy found: SCF Done]"), 4)
         for path in (missing_equilibrium, missing_cross, empty_log, no_scf):
-            self.assertIn(str(path.relative_to(self.work)), result.stderr)
+            self.assertIn(path.relative_to(self.work).as_posix(), result.stderr.replace("\\", "/"))
         self.assertIn("does not confirm normal Gaussian termination", result.stderr)
         self.assertIn("check Gaussian termination and SCF convergence", result.stderr)
         self.assertIn('cck marcus "oset.inp" -step 3', result.stderr)
@@ -1081,7 +1081,7 @@ class MarcusReportTests(unittest.TestCase):
         self.assertTrue((self.work / "oset_step_1/.marcus_manifest_step1").is_file())
         self.assertTrue((self.work / "oset_step_2/.marcus_manifest_step2").is_file())
         equilibrium = (self.work / "oset_step_2/TEA-singlet-neutral_init.gau").read_text(encoding="utf-8")
-        self.assertIn(str(self.work / "oset_step_1/TEA-singlet-neutral_init.chk"), equilibrium)
+        self.assertIn((self.work / "oset_step_1/TEA-singlet-neutral_init.chk").as_posix(), equilibrium.replace("\\", "/"))
 
         # Regeneration deliberately replaces matching inputs and manifests, but
         # must not touch Gaussian results or checkpoints.
